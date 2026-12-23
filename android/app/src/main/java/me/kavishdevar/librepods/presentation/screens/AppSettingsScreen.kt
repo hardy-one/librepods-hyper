@@ -58,6 +58,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -248,9 +253,16 @@ fun AppSettingsScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            val conversationAwarenessVolume = state.conversationAwarenessVolume
-            LaunchedEffect(conversationAwarenessVolume) {
-                viewModel.setConversationAwarenessVolume(conversationAwarenessVolume)
+            val stateConversationAwarenessVolume = state.conversationAwarenessVolume
+            var conversationAwarenessVolume by remember {
+                mutableStateOf(stateConversationAwarenessVolume)
+            }
+            var conversationVolumeJob by remember { mutableStateOf<Job?>(null) }
+            val conversationScope = rememberCoroutineScope()
+            LaunchedEffect(stateConversationAwarenessVolume) {
+                if (conversationAwarenessVolume != stateConversationAwarenessVolume) {
+                    conversationAwarenessVolume = stateConversationAwarenessVolume
+                }
             }
 
             StyledSlider(
@@ -261,9 +273,12 @@ fun AppSettingsScreen(
                 startLabel = "10%",
                 endLabel = "85%",
                 onValueChange = { newValue ->
-                    viewModel.setConversationAwarenessVolume(
-                        newValue
-                    )
+                    conversationAwarenessVolume = newValue
+                    conversationVolumeJob?.cancel()
+                    conversationVolumeJob = conversationScope.launch {
+                        delay(200)
+                        viewModel.setConversationAwarenessVolume(newValue)
+                    }
                 },
                 independent = true,
                 enabled = state.isPremium

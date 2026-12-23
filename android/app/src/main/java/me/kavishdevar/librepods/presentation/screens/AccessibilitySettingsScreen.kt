@@ -45,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
@@ -74,7 +75,6 @@ import me.kavishdevar.librepods.presentation.viewmodel.AirPodsViewModel
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.time.Duration.Companion.milliseconds
 
-private var phoneMediaDebounceJob: Job? = null
 
 @SuppressLint("DefaultLocale")
 @ExperimentalHazeMaterialsApi
@@ -137,11 +137,7 @@ fun AccessibilitySettingsScreen(viewModel: AirPodsViewModel, navigateToPurchase:
             state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.DOUBLE_CLICK_INTERVAL]?.getOrNull(
                 0
             )
-        var selectedPressSpeed by remember {
-            mutableStateOf(
-                pressSpeedOptions[selectedPressSpeedValue] ?: pressSpeedOptions[0]
-            )
-        }
+        val selectedPressSpeed = pressSpeedOptions[selectedPressSpeedValue] ?: pressSpeedOptions[0]
 
         val pressAndHoldDurationOptions = mapOf(
             0.toByte() to stringResource(R.string.default_option),
@@ -153,12 +149,9 @@ fun AccessibilitySettingsScreen(viewModel: AirPodsViewModel, navigateToPurchase:
             state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.CLICK_HOLD_INTERVAL]?.getOrNull(
                 0
             )
-        var selectedPressAndHoldDuration by remember {
-            mutableStateOf(
-                pressAndHoldDurationOptions[selectedPressAndHoldDurationValue]
-                    ?: pressAndHoldDurationOptions[0]
-            )
-        }
+        val selectedPressAndHoldDuration =
+            pressAndHoldDurationOptions[selectedPressAndHoldDurationValue]
+                ?: pressAndHoldDurationOptions[0]
 
         val volumeSwipeSpeedOptions = mapOf(
             1.toByte() to stringResource(R.string.default_option),
@@ -169,20 +162,24 @@ fun AccessibilitySettingsScreen(viewModel: AirPodsViewModel, navigateToPurchase:
             state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.VOLUME_SWIPE_INTERVAL]?.getOrNull(
                 0
             )
-        var selectedVolumeSwipeSpeed by remember {
-            mutableStateOf(
-                volumeSwipeSpeedOptions[selectedVolumeSwipeSpeedValue]
-                    ?: volumeSwipeSpeedOptions[1]
-            )
-        }
+        val selectedVolumeSwipeSpeed =
+            volumeSwipeSpeedOptions[selectedVolumeSwipeSpeedValue]
+                ?: volumeSwipeSpeedOptions[1.toByte()] ?: volumeSwipeSpeedOptions.values.first()
 
         val phoneMediaEQ = remember { mutableStateOf(FloatArray(8) { 0.5f }) }
         val phoneEQEnabled = remember { mutableStateOf(false) }
         val mediaEQEnabled = remember { mutableStateOf(false) }
+        val phoneScope = rememberCoroutineScope()
+        var phoneMediaInitialized by remember { mutableStateOf(false) }
+        var phoneMediaDebounceJob by remember { mutableStateOf<Job?>(null) }
 
         LaunchedEffect(phoneMediaEQ.value, phoneEQEnabled.value, mediaEQEnabled.value) {
+            if (!phoneMediaInitialized) {
+                phoneMediaInitialized = true
+                return@LaunchedEffect
+            }
             phoneMediaDebounceJob?.cancel()
-            phoneMediaDebounceJob = CoroutineScope(Dispatchers.IO).launch {
+            phoneMediaDebounceJob = phoneScope.launch {
                 delay(150.milliseconds)
                 try {
                     val phoneByte = if (phoneEQEnabled.value) 0x01.toByte() else 0x02.toByte()
@@ -210,7 +207,6 @@ fun AccessibilitySettingsScreen(viewModel: AirPodsViewModel, navigateToPurchase:
                     name = label,
                     selected = selectedPressSpeed == label,
                     onClick = {
-                        selectedPressSpeed = label
 
                         viewModel.setControlCommandByte(
                             identifier = AACPManager.Companion.ControlCommandIdentifiers.DOUBLE_CLICK_INTERVAL,
@@ -230,7 +226,6 @@ fun AccessibilitySettingsScreen(viewModel: AirPodsViewModel, navigateToPurchase:
                     name = label,
                     selected = selectedPressAndHoldDuration == label,
                     onClick = {
-                        selectedPressAndHoldDuration = label
 
                         viewModel.setControlCommandByte(
                             identifier = AACPManager.Companion.ControlCommandIdentifiers.CLICK_HOLD_INTERVAL,
@@ -279,27 +274,32 @@ fun AccessibilitySettingsScreen(viewModel: AirPodsViewModel, navigateToPurchase:
             )
         }
 
-        val toneVolumeValue = remember { mutableFloatStateOf(state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.CHIME_VOLUME]?.getOrNull(0)?.toFloat() ?: 75f) }
-
-        LaunchedEffect(toneVolumeValue) {
-            snapshotFlow {
-                toneVolumeValue.floatValue
+        val stateToneVolume =
+            state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.CHIME_VOLUME]
+                ?.getOrNull(0)?.toFloat() ?: 75f
+        var toneVolumeValue by remember { mutableFloatStateOf(stateToneVolume) }
+        var toneVolumeJob by remember { mutableStateOf<Job?>(null) }
+        val toneScope = rememberCoroutineScope()
+        LaunchedEffect(stateToneVolume) {
+            if (toneVolumeValue != stateToneVolume) {
+                toneVolumeValue = stateToneVolume
             }
-                .debounce(100.milliseconds)
-                .collect {
-                    viewModel.setControlCommandValue(
-                        AACPManager.Companion.ControlCommandIdentifiers.CHIME_VOLUME,
-                        byteArrayOf(it.toInt().toByte(), 0x50)
-                    )
-                }
         }
 
         StyledSlider(
             label = stringResource(R.string.tone_volume),
             description = stringResource(R.string.tone_volume_description),
-            value = toneVolumeValue.floatValue,
-            onValueChange = {
-                toneVolumeValue.floatValue = it
+            value = toneVolumeValue,
+            onValueChange = { newValue ->
+                toneVolumeValue = newValue
+                toneVolumeJob?.cancel()
+                toneVolumeJob = toneScope.launch {
+                    delay(100.milliseconds)
+                    viewModel.setControlCommandValue(
+                        AACPManager.Companion.ControlCommandIdentifiers.CHIME_VOLUME,
+                        byteArrayOf(newValue.toInt().toByte(), 0x50)
+                    )
+                }
             },
             valueRange = 0f..100f,
             snapPoints = listOf(75f),
@@ -335,7 +335,6 @@ fun AccessibilitySettingsScreen(viewModel: AirPodsViewModel, navigateToPurchase:
                         name = label,
                         selected = selectedVolumeSwipeSpeed == label,
                         onClick = {
-                            selectedVolumeSwipeSpeed = label
 
                             viewModel.setControlCommandByte(
                                 identifier = AACPManager.Companion.ControlCommandIdentifiers.VOLUME_SWIPE_INTERVAL,

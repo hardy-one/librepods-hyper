@@ -32,11 +32,14 @@ import androidx.core.content.edit
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import me.kavishdevar.librepods.BuildConfig
+import me.kavishdevar.librepods.presentation.settings.PremiumStatus
+import me.kavishdevar.librepods.presentation.settings.computeEffectivePremium
 import me.kavishdevar.librepods.billing.BillingManager
 import me.kavishdevar.librepods.bluetooth.AACPManager
 import me.kavishdevar.librepods.bluetooth.AACPManager.Companion.ControlCommandIdentifiers
@@ -87,7 +90,7 @@ data class AirPodsUiState(
     val automaticConnectionEnabled: Boolean = true,
 
     val leftAction: StemAction = StemAction.CYCLE_NOISE_CONTROL_MODES,
-    val rightAction: StemAction = StemAction.CYCLE_NOISE_CONTROL_MODES,
+    val rightAction: StemAction = StemAction.DIGITAL_ASSISTANT,
 
     val loudSoundReductionEnabled: Boolean = false,
     val transparencyData: ByteArray = byteArrayOf(),
@@ -104,6 +107,7 @@ data class AirPodsUiState(
     val heartRateNeedsLocalRoute: Boolean = false,
 
     val connectionSuccessful: Boolean = false,
+    val bypassDeviceCheck: Boolean = false,
     val timeUntilFOSSPremiumExpiry: Long = 0L,
 
     val customEq: CustomEq = CustomEq(1, 50, 50, 50) // disabled
@@ -198,15 +202,24 @@ class AirPodsViewModel(
     private lateinit var appContext: Context
     private lateinit var service: AirPodsService
     private lateinit var controlRepo: ControlCommandRepository
+    private var preferencesListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    private var broadcastRegistered = false
+    private var billingJob: Job? = null
+    private var playBillingPremium = false
+    private var isInitialized = false
 
     var isReady by mutableStateOf(false)
         private set
 
     fun init(service: AirPodsService, controlRepo: ControlCommandRepository, sharedPreferences: SharedPreferences, appContext: Context) {
+        // Re-binding the service after backgrounding must not stack listeners, receivers or collectors.
+        cleanupObservers()
+
         this.service = service
         this.controlRepo = controlRepo
         this.sharedPreferences = sharedPreferences
         this.appContext = appContext
+        isInitialized = true
 
         observeBroadcasts()
         loadName()
@@ -236,7 +249,40 @@ class AirPodsViewModel(
         isReady = true
     }
 
-    private var heartRateObservation: kotlinx.coroutines.Job? = null
+    private fun cleanupObservers() {
+        preferencesListener?.let { listener ->
+            if (::sharedPreferences.isInitialized) {
+                runCatching { sharedPreferences.unregisterOnSharedPreferenceChangeListener(listener) }
+            }
+        }
+        preferencesListener = null
+
+        if (broadcastRegistered && ::appContext.isInitialized) {
+            runCatching { appContext.unregisterReceiver(broadcastReceiver) }
+        }
+        broadcastRegistered = false
+
+        if (::controlRepo.isInitialized) {
+            listeners.forEach { (id, listener) ->
+                runCatching { controlRepo.remove(id, listener) }
+            }
+        }
+        listeners.clear()
+
+        if (::service.isInitialized) {
+            runCatching { service.aacpManager.customEqCallback = null }
+            runCatching { service.attManager.setOnNotificationReceived(null) }
+        }
+
+        heartRateObservation?.cancel()
+        heartRateObservation = null
+        billingJob?.cancel()
+        billingJob = null
+        isInitialized = false
+    }
+
+    private var heartRateObservation: Job? = null
+
 
     fun setHeartRateMonitoringEnabled(enabled: Boolean) {
         if (!isDemoMode) service.setHeartRateMonitoringEnabled(enabled)
@@ -292,11 +338,9 @@ class AirPodsViewModel(
     }
 
     override fun onCleared() {
-        listeners.forEach { (id, listener) ->
-            controlRepo.remove(id, listener)
-        }
-        service.aacpManager.customEqCallback = null
-        appContext.unregisterReceiver(broadcastReceiver)
+        cleanupObservers()
+        isReady = false
+        super.onCleared()
     }
 
     private fun loadName() {
@@ -304,10 +348,30 @@ class AirPodsViewModel(
         _uiState.update { it.copy(deviceName = name) }
     }
 
+    private fun applyPremiumStatus(status: PremiumStatus) {
+        if (status.clearExpiredPremium) {
+            sharedPreferences.edit {
+                remove("premium_expiry_time")
+                remove("foss_upgraded")
+            }
+        }
+        status.persistExpiryMillis?.let { expiry ->
+            sharedPreferences.edit { putLong("premium_expiry_time", expiry) }
+        }
+        _uiState.update {
+            it.copy(
+                isPremium = status.isPremium,
+                timeUntilFOSSPremiumExpiry = status.timeUntilFossExpiryMillis,
+            )
+        }
+    }
+
     private fun observeBilling() {
         if (isDemoMode) return
-        viewModelScope.launch {
+        billingJob?.cancel()
+        billingJob = viewModelScope.launch {
             BillingManager.provider.isPremium.collect { premium ->
+                playBillingPremium = premium
                 if (premium) {
                     sharedPreferences.edit {
                         remove("premium_expiry_time")
@@ -315,14 +379,17 @@ class AirPodsViewModel(
                     }
                     _uiState.update { it.copy(isPremium = true, timeUntilFOSSPremiumExpiry = 0L) }
                 } else {
-                    if (_uiState.value.timeUntilFOSSPremiumExpiry <= 0L) {
-                        setControlCommandBoolean(
-                            ControlCommandIdentifiers.CONVERSATION_DETECT_CONFIG,
-                            false
-                        )
-                        setHeadGesturesEnabled(false)
-                        _uiState.update { it.copy(isPremium = false) }
-                    }
+                    // Never rewrite user-controlled preferences (e.g. head_gestures) just because
+                    // Play Billing has not delivered its initial result yet. Only recompute the
+                    // effective entitlement from persisted state.
+                    val status = computeEffectivePremium(
+                        fossUpgraded = sharedPreferences.getBoolean("foss_upgraded", false),
+                        expiryMillis = sharedPreferences.getLong("premium_expiry_time", 0L),
+                        playBillingPremium = false,
+                        playBuild = BuildConfig.PLAY_BUILD,
+                        nowMillis = System.currentTimeMillis(),
+                    )
+                    applyPremiumStatus(status)
                 }
             }
         }
@@ -334,9 +401,11 @@ class AirPodsViewModel(
                 "name" -> loadName()
                 "off_listening_mode", "automatic_ear_detection", "automatic_connection_ctrl_cmd",
                 "head_gestures", "left_long_press_action", "right_long_press_action",
-                "dynamic_end_of_charge", "foss_upgraded", "premium_expiry_time" -> loadSharedPreferences()
+                "dynamic_end_of_charge", "foss_upgraded", "premium_expiry_time",
+                "connection_successful", "bypass_device_check.v2" -> loadSharedPreferences()
             }
         }
+        preferencesListener = listener
         sharedPreferences.registerOnSharedPreferenceChangeListener(listener)
     }
 
@@ -380,6 +449,7 @@ class AirPodsViewModel(
 
         val filter = IntentFilter().apply {
             addAction(AirPodsNotifications.AIRPODS_CONNECTED)
+            addAction(AirPodsNotifications.AIRPODS_L2CAP_CONNECTED)
             addAction(AirPodsNotifications.AIRPODS_DISCONNECTED)
             addAction(AirPodsNotifications.BATTERY_DATA)
             addAction(AirPodsNotifications.EQ_DATA)
@@ -389,6 +459,7 @@ class AirPodsViewModel(
         appContext.registerReceiver(
             broadcastReceiver, filter, Context.RECEIVER_NOT_EXPORTED
         )
+        broadcastRegistered = true
     }
 
     fun setControlCommandValue(
@@ -503,22 +574,22 @@ class AirPodsViewModel(
         val automaticConnectionEnabled =
             sharedPreferences.getBoolean("automatic_connection_ctrl_cmd", true)
         val headGesturesEnabled = sharedPreferences.getBoolean("head_gestures", true)
-        val leftAction = StemAction.valueOf(
+        val leftAction = StemAction.fromString(
             sharedPreferences.getString(
                 "left_long_press_action",
                 "CYCLE_NOISE_CONTROL_MODES"
             ) ?: "CYCLE_NOISE_CONTROL_MODES"
-        )
-        val rightAction = StemAction.valueOf(
+        ) ?: StemAction.CYCLE_NOISE_CONTROL_MODES
+        val rightAction = StemAction.fromString(
             sharedPreferences.getString(
                 "right_long_press_action",
-                "CYCLE_NOISE_CONTROL_MODES"
-            ) ?: "CYCLE_NOISE_CONTROL_MODES"
-        )
+                "DIGITAL_ASSISTANT"
+            ) ?: "DIGITAL_ASSISTANT"
+        ) ?: StemAction.DIGITAL_ASSISTANT
         val vendorIdHook = xposedRemotePref.getBoolean("vendor_id_hook", false)
         val dynamicEndOfCharge = sharedPreferences.getBoolean("dynamic_end_of_charge", false)
-
         val connectionSuccessful = sharedPreferences.getBoolean("connection_successful", false)
+        val bypassDeviceCheck = sharedPreferences.getBoolean("bypass_device_check.v2", false)
 
         _uiState.update {
             it.copy(
@@ -531,57 +602,18 @@ class AirPodsViewModel(
                 vendorIdHook = vendorIdHook,
                 dynamicEndOfCharge = dynamicEndOfCharge,
                 connectionSuccessful = connectionSuccessful,
+                bypassDeviceCheck = bypassDeviceCheck,
             )
         }
 
-        // faulty update on Play caused PLAY_BUILD to be false and resulted in use of FOSS billing in Play. since FOSS is not verified, we need to give 2 weeks to verify the purchase
-        if (BuildConfig.PLAY_BUILD) {
-            val fossUpgraded = sharedPreferences.getBoolean("foss_upgraded", false)
-            val expiryTime = sharedPreferences.getLong("premium_expiry_time", 0L)
-            val now = System.currentTimeMillis()
-
-            when {
-                // existing temporary premium
-                expiryTime > 0L -> {
-                    if (expiryTime <= now) {
-                        sharedPreferences.edit {
-                            remove("premium_expiry_time")
-                            remove("foss_upgraded")
-                        }
-
-                        _uiState.update {
-                            it.copy(
-                                timeUntilFOSSPremiumExpiry = 0L,
-                                isPremium = false
-                            )
-                        }
-                    } else {
-                        _uiState.update {
-                            it.copy(
-                                timeUntilFOSSPremiumExpiry = expiryTime - now,
-                                isPremium = true
-                            )
-                        }
-                    }
-                }
-
-                // First migration from accidental FOSS Play build
-                fossUpgraded && !_uiState.value.isPremium -> {
-                    val newExpiry = now + 28L * 24 * 60 * 60 * 1000
-
-                    sharedPreferences.edit {
-                        putLong("premium_expiry_time", newExpiry)
-                    }
-
-                    _uiState.update {
-                        it.copy(
-                            timeUntilFOSSPremiumExpiry = newExpiry - now,
-                            isPremium = true
-                        )
-                    }
-                }
-            }
-        }
+        val status = computeEffectivePremium(
+            fossUpgraded = sharedPreferences.getBoolean("foss_upgraded", false),
+            expiryMillis = sharedPreferences.getLong("premium_expiry_time", 0L),
+            playBillingPremium = playBillingPremium,
+            playBuild = BuildConfig.PLAY_BUILD,
+            nowMillis = System.currentTimeMillis(),
+        )
+        applyPremiumStatus(status)
     }
 
     fun setOffListeningMode(enabled: Boolean) {

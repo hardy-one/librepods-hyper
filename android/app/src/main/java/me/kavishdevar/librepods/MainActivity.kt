@@ -20,12 +20,8 @@
 
 package me.kavishdevar.librepods
 
-// import me.kavishdevar.librepods.screens.Onboarding
-// import me.kavishdevar.librepods.utils.RadareOffsetFinder
-//import dagger.hilt.android.AndroidEntryPoint
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Context.MODE_PRIVATE
@@ -38,6 +34,7 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -53,17 +50,13 @@ import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import me.kavishdevar.librepods.data.AirPodsNotifications
 import me.kavishdevar.librepods.data.ControlCommandRepository
 import me.kavishdevar.librepods.presentation.navigation.NavigationRoot
-import me.kavishdevar.librepods.presentation.theme.LibrePodsTheme
 import me.kavishdevar.librepods.presentation.theme.DESIGN_SYSTEM_PREF
+import me.kavishdevar.librepods.presentation.theme.LibrePodsTheme
 import me.kavishdevar.librepods.presentation.theme.readDesignSystem
 import me.kavishdevar.librepods.presentation.viewmodel.AirPodsViewModel
 import me.kavishdevar.librepods.services.AirPodsService
 import me.kavishdevar.librepods.utils.XposedState
 import kotlin.io.encoding.ExperimentalEncodingApi
-
-lateinit var serviceConnection: ServiceConnection
-lateinit var connectionStatusReceiver: BroadcastReceiver
-lateinit var testReviewReceiver: BroadcastReceiver
 
 //@AndroidEntryPoint
 @ExperimentalMaterial3Api
@@ -76,7 +69,73 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @ExperimentalHazeMaterialsApi
+    private val airPodsViewModel: AirPodsViewModel by viewModels()
+    private var serviceConnection: ServiceConnection? = null
+    private var boundToService = false
+
+    private fun bindAirPodsService() {
+        if (boundToService) return
+        val applicationContext = applicationContext
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                if (serviceConnection !== this) return
+                val binder = service as? AirPodsService.LocalBinder ?: return
+                val airPodsService = binder.getService()
+                val preferences = applicationContext.getSharedPreferences("settings", MODE_PRIVATE)
+                airPodsViewModel.init(
+                    service = airPodsService,
+                    controlRepo = ControlCommandRepository(airPodsService.aacpManager),
+                    sharedPreferences = preferences,
+                    appContext = applicationContext,
+                )
+
+                if (!preferences.contains("first_connection_successful_time")) {
+                    preferences.edit {
+                        putLong("first_connection_successful_time", System.currentTimeMillis())
+                    }
+                }
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                Log.d("MainActivity", "Service disconnected")
+            }
+        }
+
+        applicationContext.startForegroundService(Intent(applicationContext, AirPodsService::class.java))
+        val requested = applicationContext.bindService(
+            Intent(applicationContext, AirPodsService::class.java),
+            connection,
+            Context.BIND_AUTO_CREATE,
+        )
+        if (requested) {
+            serviceConnection = connection
+            boundToService = true
+        } else {
+            Log.e("MainActivity", "Failed to bind AirPodsService")
+        }
+    }
+
+    private fun unbindAirPodsService() {
+        val connection = serviceConnection ?: return
+        serviceConnection = null
+        if (boundToService) {
+            boundToService = false
+            try {
+                unbindService(connection)
+                Log.d("MainActivity", "Unbound service")
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Error while unbinding service: $e")
+            }
+        }
+    }
+
+    private fun handleOnboardingComplete() {
+        getSharedPreferences("settings", MODE_PRIVATE).edit {
+            putBoolean("onboarding_complete", true)
+        }
+        bindAirPodsService()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -85,9 +144,9 @@ class MainActivity : ComponentActivity() {
             val sharedPreferences = LocalContext.current.getSharedPreferences("settings", MODE_PRIVATE)
             val designSystem = remember { mutableStateOf(readDesignSystem(sharedPreferences)) }
 
-            val sharedPreferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { sharedPreferences, key ->
+            val sharedPreferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
                 when (key) {
-                    DESIGN_SYSTEM_PREF, "m3e_enabled" -> designSystem.value = readDesignSystem(sharedPreferences)
+                    DESIGN_SYSTEM_PREF, "m3e_enabled" -> designSystem.value = readDesignSystem(prefs)
                 }
             }
 
@@ -105,42 +164,32 @@ class MainActivity : ComponentActivity() {
 //                windowInsetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 //                windowInsetsController.hide(WindowInsetsCompat.Type.statusBars())
 
-                Main()
+                Main(
+                    airPodsViewModel = airPodsViewModel,
+                    onOnboardingComplete = ::handleOnboardingComplete,
+                )
             }
         }
     }
 
-    override fun onDestroy() {
-        try {
-            unbindService(serviceConnection)
-            Log.d("MainActivity", "Unbound service")
-        } catch (e: Exception) {
-            Log.e("MainActivity", "Error while unbinding service: $e")
+    override fun onStart() {
+        super.onStart()
+        val onboardingComplete = getSharedPreferences("settings", MODE_PRIVATE)
+            .getBoolean("onboarding_complete", false)
+        if (onboardingComplete) {
+            bindAirPodsService()
         }
-        try {
-            unregisterReceiver(connectionStatusReceiver)
-            Log.d("MainActivity", "Unregistered receiver")
-        } catch (e: Exception) {
-            Log.e("MainActivity", "Error while unregistering receiver: $e")
-        }
-        sendBroadcast(Intent(AirPodsNotifications.DISCONNECT_RECEIVERS))
-        super.onDestroy()
     }
 
     override fun onStop() {
-        try {
-            unbindService(serviceConnection)
-            Log.d("MainActivity", "Unbound service")
-        } catch (e: Exception) {
-            Log.e("MainActivity", "Error while unbinding service: $e")
-        }
-        try {
-            unregisterReceiver(connectionStatusReceiver)
-            Log.d("MainActivity", "Unregistered receiver")
-        } catch (e: Exception) {
-            Log.e("MainActivity", "Error while unregistering receiver: $e")
-        }
+        unbindAirPodsService()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        unbindAirPodsService()
+        sendBroadcast(Intent(AirPodsNotifications.DISCONNECT_RECEIVERS))
+        super.onDestroy()
     }
 }
 
@@ -148,13 +197,12 @@ class MainActivity : ComponentActivity() {
 @SuppressLint("MissingPermission", "InlinedApi", "UnspecifiedRegisterReceiverFlag")
 @OptIn(ExperimentalPermissionsApi::class, ExperimentalMaterial3Api::class)
 @Composable
-fun Main() {
+fun Main(
+    airPodsViewModel: AirPodsViewModel = viewModel(),
+    onOnboardingComplete: () -> Unit = {},
+) {
     val context = LocalContext.current
     val sharedPreferences = context.getSharedPreferences("settings", MODE_PRIVATE)
-
-    val airPodsService = remember { mutableStateOf<AirPodsService?>(null) }
-
-    val airPodsViewModel: AirPodsViewModel = viewModel()
 
     LaunchedEffect(Unit) {
         if (BuildConfig.PLAY_BUILD) {
@@ -183,54 +231,11 @@ fun Main() {
 
     val onboardingComplete = sharedPreferences.getBoolean("onboarding_complete", false)
 
-    val releaseNotesShownPrefKey = "release_notes_shown_${BuildConfig.VERSION_NAME.removeSuffix("-debug").removeSuffix("-play")}"
-    val releaseNotesShown = sharedPreferences.getBoolean(releaseNotesShownPrefKey, false)
-
-    fun bindService() {
-        context.startForegroundService(Intent(context, AirPodsService::class.java))
-        serviceConnection = object: ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                val binder = service as AirPodsService.LocalBinder
-                val service = binder.getService()
-                airPodsService.value = service
-                airPodsViewModel.init(
-                    service = service,
-                    controlRepo = ControlCommandRepository(service.aacpManager),
-                    sharedPreferences = context.getSharedPreferences("settings", MODE_PRIVATE),
-                    appContext = context.applicationContext
-                )
-
-                if (!sharedPreferences.contains("first_connection_successful_time")) {
-                    sharedPreferences.edit {
-                        putLong("first_connection_successful_time", System.currentTimeMillis())
-                    }
-                }
-            }
-
-            override fun onServiceDisconnected(name: ComponentName?) {
-                airPodsService.value = null
-            }
-        }
-
-        context.bindService(
-            Intent(context, AirPodsService::class.java),
-            serviceConnection,
-            Context.BIND_AUTO_CREATE
-        )
-    }
-
-    if (onboardingComplete) {
-        bindService()
-    }
-
     NavigationRoot(
 //        showReleaseNotes = !releaseNotesShown,
 //        updatesShown = { sharedPreferences.edit { putBoolean(releaseNotesShownPrefKey, true) } },
         showOnboarding = !onboardingComplete,
-        onboardingComplete = {
-            sharedPreferences.edit { putBoolean("onboarding_complete", true) }
-            bindService()
-        },
+        onboardingComplete = onOnboardingComplete,
         airPodsViewModel = airPodsViewModel
     )
 }

@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,16 +91,21 @@ fun AdaptiveStrengthScreen(viewModel: AirPodsViewModel, navigateToPurchase: () -
             }
             Spacer(modifier = Modifier.height(16.dp))
         }
-        val sliderValue = remember {
-            mutableFloatStateOf(100f - (state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.AUTO_ANC_STRENGTH]?.getOrNull(0)?.toFloat() ?: 50f))
+        val stateSliderValue = 100f - (
+            state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.AUTO_ANC_STRENGTH]
+                ?.getOrNull(0)?.toFloat() ?: 50f
+            )
+        var sliderValue by remember { mutableFloatStateOf(stateSliderValue) }
+        LaunchedEffect(stateSliderValue) {
+            if (sliderValue != stateSliderValue) sliderValue = stateSliderValue
         }
         var job by remember { mutableStateOf<Job?>(null) }
         val scope = rememberCoroutineScope()
         StyledSlider(
             label = stringResource(R.string.customize_adaptive_audio),
-            value = sliderValue.floatValue,
+            value = sliderValue,
             onValueChange = {
-                sliderValue.floatValue = it
+                sliderValue = it
                 job?.cancel()
                 job = scope.launch {
                     delay(150)

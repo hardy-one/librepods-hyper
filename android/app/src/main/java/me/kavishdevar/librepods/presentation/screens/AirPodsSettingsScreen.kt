@@ -557,10 +557,7 @@ fun AirPodsSettingsScreen(
                 item(key = "head_tracking") {
                     StyledListItem(
                         name = stringResource(R.string.head_gestures),
-                        description = if (sharedPreferences.getBoolean(
-                                "head_gestures", false
-                            )
-                        ) stringResource(R.string.on) else stringResource(R.string.off),
+                        description = if (state.headGesturesEnabled) stringResource(R.string.on) else stringResource(R.string.off),
                         onClick = navigateToHeadTracking
                     )
                 }
@@ -858,7 +855,7 @@ fun AirPodsSettingsScreen(
                                     style = MaterialTheme.typography.headlineMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
-                                if (sharedPreferences.getBoolean("bypass_device_check.v2", false)) {
+                                if (state.bypassDeviceCheck) {
                                     Spacer(modifier = Modifier.height(16.dp))
                                     Text(
                                         text = stringResource(R.string.compatibility_check_bypassed),

@@ -57,7 +57,7 @@ fun CallControlScreen(viewModel: AirPodsViewModel, action: String, onCallControl
     val pressTwiceText = stringResource(R.string.press_twice)
     val muteUnmuteText = stringResource(R.string.mute_unmute)
 
-    var singlePressAction by remember { mutableStateOf(if ((action == muteUnmuteText) == !flipped) pressOnceText else pressTwiceText) }
+    val singlePressAction = if ((action == muteUnmuteText) == !flipped) pressOnceText else pressTwiceText
 
     val pressOnceIsAction by remember { derivedStateOf { singlePressAction == pressOnceText } }
     val flippedValue = action != muteUnmuteText
@@ -77,7 +77,6 @@ fun CallControlScreen(viewModel: AirPodsViewModel, action: String, onCallControl
                 name = pressOnceText,
                 selected = pressOnceIsAction,
                 onClick = {
-                    singlePressAction = pressOnceText
                     onCallControlValueChanged(flippedValue)
                 }
             )
@@ -86,7 +85,6 @@ fun CallControlScreen(viewModel: AirPodsViewModel, action: String, onCallControl
                 name = pressTwiceText,
                 selected = !pressOnceIsAction,
                 onClick = {
-                    singlePressAction = pressTwiceText
                     onCallControlValueChanged(!flippedValue)
                 }
             )

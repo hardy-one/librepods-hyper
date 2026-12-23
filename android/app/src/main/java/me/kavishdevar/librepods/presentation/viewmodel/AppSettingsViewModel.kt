@@ -13,8 +13,10 @@ import kotlinx.coroutines.launch
 import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.billing.BillingManager
 import me.kavishdevar.librepods.data.XposedRemotePrefProvider
-import me.kavishdevar.librepods.presentation.theme.DesignSystem
+import me.kavishdevar.librepods.presentation.settings.PremiumStatus
+import me.kavishdevar.librepods.presentation.settings.computeEffectivePremium
 import me.kavishdevar.librepods.presentation.theme.DESIGN_SYSTEM_PREF
+import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.readDesignSystem
 import kotlin.math.roundToInt
 
@@ -53,12 +55,38 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
 
     private val xposedRemotePref = XposedRemotePrefProvider.create()
 
-    val sharedPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { sharedPref, key ->
-        if (key == "connection_successful") {
-            _uiState.update { it.copy(connectionSuccessful = sharedPref.getBoolean(key, false)) }
+    private var playBillingPremium = false
+
+    private val observedSettingsKeys = setOf(
+        "show_phone_battery_in_widget",
+        "conversation_awareness_pause_music",
+        "relative_conversation_awareness_volume",
+        "disconnect_when_not_wearing",
+        "takeover_when_disconnected",
+        "takeover_when_idle",
+        "takeover_when_music",
+        "takeover_when_call",
+        "takeover_when_ringing_call",
+        "takeover_when_media_start",
+        "use_alternate_head_tracking_packets",
+        "conversation_awareness_volume",
+        "custom_camera_package",
+        "vendor_att_socket",
+        "smart_routing_auto_takeover",
+        "connection_successful",
+        "show_bottom_sheet_popup",
+        "show_island_popup",
+        DESIGN_SYSTEM_PREF,
+        "m3e_enabled",
+        "foss_upgraded",
+        "premium_expiry_time",
+    )
+
+    val sharedPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key != null && key in observedSettingsKeys) {
+            loadSettings()
         }
     }
-
 
     init {
         loadSettings()
@@ -68,11 +96,25 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         sharedPreferences.unregisterOnSharedPreferenceChangeListener(sharedPrefListener)
+        super.onCleared()
+    }
+
+    private fun writePremiumSideEffects(status: PremiumStatus) {
+        if (status.clearExpiredPremium) {
+            sharedPreferences.edit {
+                remove("premium_expiry_time")
+                remove("foss_upgraded")
+            }
+        }
+        status.persistExpiryMillis?.let { expiry ->
+            sharedPreferences.edit { putLong("premium_expiry_time", expiry) }
+        }
     }
 
     private fun observeBilling() {
         viewModelScope.launch {
             BillingManager.provider.isPremium.collect { premium ->
+                playBillingPremium = premium
                 if (premium) {
                     sharedPreferences.edit {
                         remove("premium_expiry_time")
@@ -80,9 +122,19 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     _uiState.update { it.copy(isPremium = true, timeUntilFOSSPremiumExpiry = 0L) }
                 } else {
-                    // No billing premium, only update if no temporary premium is active
-                    if (_uiState.value.timeUntilFOSSPremiumExpiry <= 0L) {
-                        _uiState.update { it.copy(isPremium = false) }
+                    val status = computeEffectivePremium(
+                        fossUpgraded = sharedPreferences.getBoolean("foss_upgraded", false),
+                        expiryMillis = sharedPreferences.getLong("premium_expiry_time", 0L),
+                        playBillingPremium = false,
+                        playBuild = BuildConfig.PLAY_BUILD,
+                        nowMillis = System.currentTimeMillis(),
+                    )
+                    writePremiumSideEffects(status)
+                    _uiState.update {
+                        it.copy(
+                            isPremium = status.isPremium,
+                            timeUntilFOSSPremiumExpiry = status.timeUntilFossExpiryMillis,
+                        )
                     }
                 }
             }
@@ -90,53 +142,14 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private fun loadSettings() {
-        // faulty update on Play caused PLAY_BUILD to be false and resulted in use of FOSS billing in Play. since FOSS is not verified, we need to give 2 weeks to verify the purchase
-
-        val fossUpgraded = sharedPreferences.getBoolean("foss_upgraded", false)
-        val expiryTime = sharedPreferences.getLong("premium_expiry_time", 0L)
-        val now = System.currentTimeMillis()
-
-        when {
-            // existing temporary premium
-            expiryTime > 0L -> {
-                if (expiryTime <= now) {
-                    sharedPreferences.edit {
-                        remove("premium_expiry_time")
-                        remove("foss_upgraded")
-                    }
-
-                    _uiState.update {
-                        it.copy(
-                            timeUntilFOSSPremiumExpiry = 0L,
-                            isPremium = false
-                        )
-                    }
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            timeUntilFOSSPremiumExpiry = expiryTime - now,
-                            isPremium = true
-                        )
-                    }
-                }
-            }
-
-            // First migration from accidental FOSS Play build
-            fossUpgraded && !_uiState.value.isPremium && BuildConfig.PLAY_BUILD -> {
-                val newExpiry = now + 28L * 24 * 60 * 60 * 1000
-
-                sharedPreferences.edit {
-                    putLong("premium_expiry_time", newExpiry)
-                }
-
-                _uiState.update {
-                    it.copy(
-                        timeUntilFOSSPremiumExpiry = newExpiry - now,
-                        isPremium = true
-                    )
-                }
-            }
-        }
+        val status = computeEffectivePremium(
+            fossUpgraded = sharedPreferences.getBoolean("foss_upgraded", false),
+            expiryMillis = sharedPreferences.getLong("premium_expiry_time", 0L),
+            playBillingPremium = playBillingPremium,
+            playBuild = BuildConfig.PLAY_BUILD,
+            nowMillis = System.currentTimeMillis(),
+        )
+        writePremiumSideEffects(status)
 
         _uiState.update { currentState ->
             currentState.copy(
@@ -161,7 +174,9 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
                 connectionSuccessful = sharedPreferences.getBoolean("connection_successful", false),
                 showBottomSheetPopup = sharedPreferences.getBoolean("show_bottom_sheet_popup", true),
                 showIslandPopup = sharedPreferences.getBoolean("show_island_popup", true),
-                designSystem = readDesignSystem(sharedPreferences)
+                designSystem = readDesignSystem(sharedPreferences),
+                isPremium = status.isPremium,
+                timeUntilFOSSPremiumExpiry = status.timeUntilFossExpiryMillis,
             )
         }
     }

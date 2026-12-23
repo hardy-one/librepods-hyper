@@ -45,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +69,8 @@ import me.kavishdevar.librepods.bluetooth.ATTHandles
 import me.kavishdevar.librepods.data.HearingAidSettings
 import me.kavishdevar.librepods.data.parseHearingAidSettingsResponse
 import me.kavishdevar.librepods.data.sendHearingAidSettings
+import me.kavishdevar.librepods.presentation.settings.EarToneSettings
+import me.kavishdevar.librepods.presentation.settings.splitEarAmplifications
 import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LibrePodsTheme
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
@@ -145,40 +148,45 @@ fun UpdateHearingTestScreen(
         }
 
         val debounceJob = remember { mutableStateOf<Job?>(null) }
-        val initialized = rememberSaveable { mutableStateOf(false) }
 
-        val hearingAidSettings = remember {
+        var leftEqText by remember { mutableStateOf(List(8) { "" }) }
+        var rightEqText by remember { mutableStateOf(List(8) { "" }) }
+        var earToneSettings by remember {
             mutableStateOf(
-                HearingAidSettings(
-                    leftEQ = leftEQ.value,
-                    rightEQ = rightEQ.value,
-                    leftAmplification = leftAmplification.floatValue,
-                    rightAmplification = rightAmplification.floatValue,
-                    leftTone = tone.floatValue,
-                    rightTone = tone.floatValue,
-                    leftConversationBoost = conversationBoostEnabled.value,
-                    rightConversationBoost = conversationBoostEnabled.value,
-                    leftAmbientNoiseReduction = ambientNoiseReduction.floatValue,
-                    rightAmbientNoiseReduction = ambientNoiseReduction.floatValue,
-                    netAmplification = leftAmplification.floatValue + rightAmplification.floatValue / 2,
-                    balance = 0.5f + (rightAmplification.floatValue - leftAmplification.floatValue) / 2,
-                    ownVoiceAmplification = ownVoiceAmplification.floatValue
+                EarToneSettings(
+                    leftTone = 0.5f,
+                    rightTone = 0.5f,
+                    leftConversationBoost = false,
+                    rightConversationBoost = false,
+                    leftAmbientNoiseReduction = 0f,
+                    rightAmbientNoiseReduction = 0f,
                 )
             )
         }
+        var userEdited by remember { mutableStateOf(false) }
 
         LaunchedEffect(state.hearingAidData) {
             val parsed = parseHearingAidSettingsResponse(state.hearingAidData)
             if (parsed != null) {
                 leftEQ.value = parsed.leftEQ.copyOf()
                 rightEQ.value = parsed.rightEQ.copyOf()
+                leftEqText = parsed.leftEQ.map { it.toString() }
+                rightEqText = parsed.rightEQ.map { it.toString() }
                 conversationBoostEnabled.value = parsed.leftConversationBoost
                 tone.floatValue = parsed.leftTone
                 ambientNoiseReduction.floatValue = parsed.leftAmbientNoiseReduction
                 ownVoiceAmplification.floatValue = parsed.ownVoiceAmplification
                 leftAmplification.floatValue = parsed.leftAmplification
                 rightAmplification.floatValue = parsed.rightAmplification
-                initialized.value = true
+                earToneSettings = EarToneSettings(
+                    leftTone = parsed.leftTone,
+                    rightTone = parsed.rightTone,
+                    leftConversationBoost = parsed.leftConversationBoost,
+                    rightConversationBoost = parsed.rightConversationBoost,
+                    leftAmbientNoiseReduction = parsed.leftAmbientNoiseReduction,
+                    rightAmbientNoiseReduction = parsed.rightAmbientNoiseReduction,
+                )
+                userEdited = false
                 Log.d(TAG, "Updated hearing aid settings from notification")
             } else {
                 Log.w(TAG, "Failed to parse hearing aid settings from notification")
@@ -186,6 +194,7 @@ fun UpdateHearingTestScreen(
         }
 
         LaunchedEffect(
+            userEdited,
             leftEQ.value,
             rightEQ.value,
             conversationBoostEnabled.value,
@@ -195,24 +204,28 @@ fun UpdateHearingTestScreen(
             ambientNoiseReduction.floatValue,
             ownVoiceAmplification.floatValue
         ) {
-            if (!initialized.value) return@LaunchedEffect
-            hearingAidSettings.value = HearingAidSettings(
+            if (!userEdited) return@LaunchedEffect
+            val amplification = splitEarAmplifications(
+                leftAmplification.floatValue,
+                rightAmplification.floatValue,
+            )
+            val hearingAidSettings = HearingAidSettings(
                 leftEQ = leftEQ.value,
                 rightEQ = rightEQ.value,
                 leftAmplification = leftAmplification.floatValue,
                 rightAmplification = rightAmplification.floatValue,
-                leftTone = tone.floatValue,
-                rightTone = tone.floatValue,
-                leftConversationBoost = conversationBoostEnabled.value,
-                rightConversationBoost = conversationBoostEnabled.value,
-                leftAmbientNoiseReduction = ambientNoiseReduction.floatValue,
-                rightAmbientNoiseReduction = ambientNoiseReduction.floatValue,
-                netAmplification = leftAmplification.floatValue + rightAmplification.floatValue / 2,
-                balance = 0.5f + (rightAmplification.floatValue - leftAmplification.floatValue) / 2,
+                leftTone = earToneSettings.leftTone,
+                rightTone = earToneSettings.rightTone,
+                leftConversationBoost = earToneSettings.leftConversationBoost,
+                rightConversationBoost = earToneSettings.rightConversationBoost,
+                leftAmbientNoiseReduction = earToneSettings.leftAmbientNoiseReduction,
+                rightAmbientNoiseReduction = earToneSettings.rightAmbientNoiseReduction,
+                netAmplification = amplification.netAmplification,
+                balance = amplification.balance,
                 ownVoiceAmplification = ownVoiceAmplification.floatValue
             )
-            Log.d(TAG, "Updated settings: ${hearingAidSettings.value}")
-            sendHearingAidSettings(state.hearingAidData, hearingAidSettings.value, debounceJob, setATTCharacteristicValue)
+            Log.d(TAG, "Updated settings: $hearingAidSettings")
+            sendHearingAidSettings(state.hearingAidData, hearingAidSettings, debounceJob, setATTCharacteristicValue)
         }
 
         val frequencies =
@@ -251,13 +264,15 @@ fun UpdateHearingTestScreen(
                     style = MaterialTheme.typography.labelSmall
                 )
                 OutlinedTextField(
-                    value = leftEQ.value[index].toString(),
+                    value = leftEqText.getOrElse(index) { "" },
                     onValueChange = { newValue ->
+                        leftEqText = leftEqText.toMutableList().also { it[index] = newValue }
                         val parsed = newValue.toFloatOrNull()
                         if (parsed != null) {
                             val newArray = leftEQ.value.copyOf()
                             newArray[index] = parsed
                             leftEQ.value = newArray
+                            userEdited = true
                             Log.d(TAG, "Left EQ updated at index $index to $parsed")
                         }
                     },
@@ -270,13 +285,15 @@ fun UpdateHearingTestScreen(
                     modifier = Modifier.weight(1f)
                 )
                 OutlinedTextField(
-                    value = rightEQ.value[index].toString(),
+                    value = rightEqText.getOrElse(index) { "" },
                     onValueChange = { newValue ->
+                        rightEqText = rightEqText.toMutableList().also { it[index] = newValue }
                         val parsed = newValue.toFloatOrNull()
                         if (parsed != null) {
                             val newArray = rightEQ.value.copyOf()
                             newArray[index] = parsed
                             rightEQ.value = newArray
+                            userEdited = true
                             Log.d(TAG, "Right EQ updated at index $index to $parsed")
                         }
                     },

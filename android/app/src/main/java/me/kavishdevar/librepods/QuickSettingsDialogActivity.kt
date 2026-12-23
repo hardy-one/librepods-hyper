@@ -100,45 +100,24 @@ import kotlin.math.abs
 
 class QuickSettingsDialogActivity : ComponentActivity() {
 
-    private var airPodsService: AirPodsService? = null
+    private val airPodsServiceState = mutableStateOf<AirPodsService?>(null)
     private var isBound = false
+    private var isBindingRequested = false
 
     private var isNoiseControlExpandedState by mutableStateOf(false)
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(className: ComponentName, service: IBinder) {
-            val binder = service as AirPodsService.LocalBinder
-            airPodsService = binder.getService()
+            if (isDestroyed || isFinishing) return
+            val binder = service as? AirPodsService.LocalBinder ?: return
+            airPodsServiceState.value = binder.getService()
             isBound = true
             Log.d("QSActivity", "Service bound")
-            setContent {
-                LibrePodsTheme {
-                    DraggableDismissBox(
-                        onDismiss = { finish() },
-                        onlyCollapseWhenClicked = {
-                            if (isNoiseControlExpandedState) {
-                                isNoiseControlExpandedState = false
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                    ) {
-                        if (isBound && airPodsService != null) {
-                            NewControlCenterDialogContent(
-                                service = airPodsService,
-                                isNoiseControlExpanded = isNoiseControlExpandedState,
-                                onNoiseControlExpandedChange = { isNoiseControlExpandedState = it }
-                            )
-                        }
-                    }
-                }
-            }
         }
 
         override fun onServiceDisconnected(arg0: ComponentName) {
             isBound = false
-            airPodsService = null
+            airPodsServiceState.value = null
             Log.d("QSActivity", "Service unbound")
             finish()
         }
@@ -151,9 +130,8 @@ class QuickSettingsDialogActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
         window.setGravity(Gravity.BOTTOM)
 
-        Intent(this, AirPodsService::class.java).also { intent ->
-            bindService(intent, connection, BIND_AUTO_CREATE)
-        }
+        val intent = Intent(this, AirPodsService::class.java)
+        isBindingRequested = bindService(intent, connection, BIND_AUTO_CREATE)
 
         setContent {
             LibrePodsTheme {
@@ -168,9 +146,10 @@ class QuickSettingsDialogActivity : ComponentActivity() {
                         }
                     }
                 ) {
-                    if (isBound && airPodsService != null) {
+                    val service = airPodsServiceState.value
+                    if (isBound && service != null) {
                         NewControlCenterDialogContent(
-                            service = airPodsService,
+                            service = service,
                             isNoiseControlExpanded = isNoiseControlExpandedState,
                             onNoiseControlExpandedChange = { isNoiseControlExpandedState = it }
                         )
@@ -181,11 +160,17 @@ class QuickSettingsDialogActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        if (isBound) {
-            unbindService(connection)
+        if (isBound || isBindingRequested) {
+            try {
+                unbindService(connection)
+            } catch (e: IllegalArgumentException) {
+                Log.w("QSActivity", "Service was not bound", e)
+            }
             isBound = false
+            isBindingRequested = false
         }
+        airPodsServiceState.value = null
+        super.onDestroy()
     }
 }
 
@@ -309,9 +294,49 @@ fun NewControlCenterDialogContent(
     val textColor = Color.White
 
     var currentAncMode by remember { mutableStateOf(NoiseControlMode.TRANSPARENCY) }
-    var isConvAwarenessEnabled by remember { mutableStateOf(false) }
+    var isOffModeEnabled by remember {
+        mutableStateOf(sharedPreferences.getBoolean("off_listening_mode", true))
+    }
+    var deviceName by remember {
+        mutableStateOf(sharedPreferences.getString("name", "AirPods") ?: "AirPods")
+    }
+    var isConvAwarenessEnabled by remember(service) {
+        mutableStateOf(
+            service?.aacpManager?.controlCommandStatusList
+                ?.find {
+                    it.identifier == AACPManager.Companion.ControlCommandIdentifiers.CONVERSATION_DETECT_CONFIG
+                }
+                ?.value
+                ?.getOrNull(0) == 0x01.toByte()
+        )
+    }
 
-    val isOffModeEnabled = remember { sharedPreferences.getBoolean("off_listening_mode", true) }
+    DisposableEffect(sharedPreferences) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+            when (key) {
+                "off_listening_mode" -> isOffModeEnabled = prefs.getBoolean(key, true)
+                "name" -> deviceName = prefs.getString(key, "AirPods") ?: "AirPods"
+            }
+        }
+        sharedPreferences.registerOnSharedPreferenceChangeListener(listener)
+        onDispose {
+            sharedPreferences.unregisterOnSharedPreferenceChangeListener(listener)
+        }
+    }
+
+    DisposableEffect(service) {
+        val repository = service?.let { me.kavishdevar.librepods.data.ControlCommandRepository(it.aacpManager) }
+        val identifier = AACPManager.Companion.ControlCommandIdentifiers.CONVERSATION_DETECT_CONFIG
+        val listener = repository?.observe(identifier) { value ->
+            isConvAwarenessEnabled = value.getOrNull(0) == 0x01.toByte()
+        }
+        onDispose {
+            if (repository != null && listener != null) {
+                repository.remove(identifier, listener)
+            }
+        }
+    }
+
     val availableModes = remember(isOffModeEnabled) {
         mutableListOf(
             NoiseControlMode.TRANSPARENCY,
@@ -323,7 +348,6 @@ fun NewControlCenterDialogContent(
             }
         }
     }
-
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }
     var currentVolumeInt by remember { mutableIntStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)) }
@@ -360,7 +384,7 @@ fun NewControlCenterDialogContent(
         }
         val filter = IntentFilter(AirPodsNotifications.ANC_DATA)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(ancReceiver, filter, Context.RECEIVER_EXPORTED)
+            context.registerReceiver(ancReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             context.registerReceiver(ancReceiver, filter)
         }
@@ -372,7 +396,6 @@ fun NewControlCenterDialogContent(
                 initialMode = NoiseControlMode.TRANSPARENCY
             }
             currentAncMode = initialMode
-            isConvAwarenessEnabled = sharedPreferences.getBoolean("conversation_awareness", true)
             Log.d("QSActivity", "Initial ANC: $currentAncMode, ConvAware: $isConvAwarenessEnabled")
         }
 
@@ -394,13 +417,16 @@ fun NewControlCenterDialogContent(
             }
         }
         val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
-        context.registerReceiver(volumeReceiver, filter)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(volumeReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(volumeReceiver, filter)
+        }
         onDispose {
             context.unregisterReceiver(volumeReceiver)
         }
     }
 
-    val deviceName = remember { sharedPreferences.getString("name", "AirPods") ?: "AirPods" }
 
     Column(
         modifier = Modifier
@@ -580,7 +606,6 @@ fun NewControlCenterDialogContent(
                                                     identifier = AACPManager.Companion.ControlCommandIdentifiers.CONVERSATION_DETECT_CONFIG.value,
                                                     value = newState
                                                 )
-                                                isConvAwarenessEnabled = newState
                                             },
                                             indication = null,
                                             interactionSource = remember { MutableInteractionSource() }
