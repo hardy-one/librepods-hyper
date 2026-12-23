@@ -82,16 +82,14 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
     val backdrop = rememberLayerBackdrop()
 
     val showDialog = remember { mutableStateOf(false) }
-    val initialLoad = remember { mutableStateOf(true) }
 
     val state by viewModel.uiState.collectAsState()
 
-    val hearingAidEnabled = remember {
+    val hearingAidEnabled: Boolean = run {
         val aidStatus = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID]
         val assistStatus = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG]
-        mutableStateOf((aidStatus?.getOrNull(1) == 0x01.toByte()) && (assistStatus?.getOrNull(0) == 0x01.toByte()))
+        (aidStatus?.getOrNull(1) == 0x01.toByte()) && (assistStatus?.getOrNull(0) == 0x01.toByte())
     }
-
 
     val m3eEnabled = LocalDesignSystem.current != DesignSystem.Apple
     val topPadding = if (m3eEnabled) 0.dp else WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 84.dp
@@ -112,16 +110,6 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
 //            val adjustMediaEnabled = remember { mutableStateOf(false) }
 //            val adjustPhoneEnabled = remember { mutableStateOf(false) }
 
-        LaunchedEffect(hearingAidEnabled.value) {
-            if (hearingAidEnabled.value && !initialLoad.value) {
-                showDialog.value = true
-            } else if (!hearingAidEnabled.value && !initialLoad.value) {
-                viewModel.setControlCommandValue(AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID, byteArrayOf(0x01, 0x02))
-                viewModel.setControlCommandByte(AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG, 0x02.toByte())
-                hearingAidEnabled.value = false
-            }
-            initialLoad.value = false
-        }
 
 //            fun onAdjustPhoneChange(value: Boolean) {
 //                // TODO
@@ -134,8 +122,21 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
         StyledList (title = stringResource(R.string.hearing_aid)) {
             StyledToggle(
                 label = stringResource(R.string.hearing_aid),
-                checked = hearingAidEnabled.value,
-                onCheckedChange = { hearingAidEnabled.value = it },
+                checked = hearingAidEnabled,
+                onCheckedChange = { enabled ->
+                    if (enabled) {
+                        showDialog.value = true
+                    } else {
+                        viewModel.setControlCommandValue(
+                            AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID,
+                            byteArrayOf(0x01, 0x02)
+                        )
+                        viewModel.setControlCommandByte(
+                            AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG,
+                            0x02.toByte()
+                        )
+                    }
+                },
             )
             StyledListItem(
                 name = stringResource(R.string.adjustments),
@@ -215,7 +216,6 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
                 viewModel.setControlCommandValue(AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID, byteArrayOf(0x01, 0x01))
             }
             viewModel.setControlCommandByte(AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG, 0x01.toByte())
-            hearingAidEnabled.value = true
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     if (state.hearingAidData.isEmpty()) {
@@ -235,7 +235,6 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
             }
         },
         onDismiss = {
-            hearingAidEnabled.value = false
             showDialog.value = false
         },
          backdrop = backdrop

@@ -75,6 +75,9 @@ enum class IslandType {
 }
 
 class IslandWindow(private val context: Context) {
+    companion object {
+        private var activeWindow: IslandWindow? = null
+    }
     private val windowManager: WindowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     @SuppressLint("InflateParams")
     private val islandView: View = LayoutInflater.from(context).inflate(R.layout.island_window, null)
@@ -166,8 +169,14 @@ class IslandWindow(private val context: Context) {
         "SetTextI18n"
     )
     fun show(name: String, batteryPercentage: Int, context: Context, type: IslandType = IslandType.CONNECTED, reversed: Boolean = false, otherDeviceName: String? = null) {
-        if (ServiceManager.getService()?.islandOpen == true) return
-        else ServiceManager.getService()?.islandOpen = true
+        val previous = activeWindow
+        if (previous != null && previous !== this) {
+            previous.forceClose()
+        }
+        if (activeWindow === this && ServiceManager.getService()?.islandOpen == true) return
+        activeWindow = this
+        ServiceManager.getService()?.islandOpen = true
+        ServiceManager.getService()?.islandWindow = this
 
         val displayMetrics = Resources.getSystem().displayMetrics
         val width = (displayMetrics.widthPixels * 0.95).toInt()
@@ -664,7 +673,8 @@ class IslandWindow(private val context: Context) {
             }
 
             ServiceManager.getService()?.islandOpen = false
-            autoCloseHandler?.removeCallbacks(autoCloseRunnable ?: return)
+            if (activeWindow === this) activeWindow = null
+            autoCloseRunnable?.let { autoCloseHandler?.removeCallbacks(it) }
 
             resetStretchEffects()
 
@@ -713,6 +723,7 @@ class IslandWindow(private val context: Context) {
             e("IslandWindow", "Error removing view: $e")
         }
         isClosing = false
+        if (activeWindow === this) activeWindow = null
         // Make sure all animations are canceled
         try {
             springAnimation.cancel()
@@ -732,7 +743,6 @@ class IslandWindow(private val context: Context) {
             return
         }
         try {
-            if (isClosing) return
             isClosing = true
 
             try {
@@ -742,7 +752,8 @@ class IslandWindow(private val context: Context) {
             }
 
             ServiceManager.getService()?.islandOpen = false
-            autoCloseHandler?.removeCallbacks(autoCloseRunnable ?: return)
+            if (activeWindow === this) activeWindow = null
+            autoCloseRunnable?.let { autoCloseHandler?.removeCallbacks(it) }
 
             // Cancel all ongoing animations
             springAnimation.cancel()

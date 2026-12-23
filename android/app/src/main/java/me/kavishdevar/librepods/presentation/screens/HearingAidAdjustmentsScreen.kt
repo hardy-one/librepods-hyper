@@ -43,6 +43,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -55,6 +56,9 @@ import me.kavishdevar.librepods.data.parseHearingAidSettingsResponse
 import me.kavishdevar.librepods.data.sendHearingAidSettings
 import me.kavishdevar.librepods.presentation.components.StyledSlider
 import me.kavishdevar.librepods.presentation.components.StyledToggle
+import me.kavishdevar.librepods.presentation.settings.EarToneSettings
+import me.kavishdevar.librepods.presentation.settings.combineEarAmplifications
+import me.kavishdevar.librepods.presentation.settings.splitEarAmplifications
 import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
 import me.kavishdevar.librepods.presentation.viewmodel.AirPodsViewModel
@@ -72,50 +76,64 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
 
     val debounceJob = remember { mutableStateOf<Job?>(null) }
 
-    val amplificationSliderValue = rememberSaveable { mutableFloatStateOf(0.5f) }
-    val balanceSliderValue = rememberSaveable { mutableFloatStateOf(0.5f) }
-    val toneSliderValue = rememberSaveable { mutableFloatStateOf(0.5f) }
-    val ambientNoiseReductionSliderValue = rememberSaveable { mutableFloatStateOf(0.0f) }
+    val amplificationSliderValue = rememberSaveable { mutableFloatStateOf(0f) }
+    val balanceSliderValue = rememberSaveable { mutableFloatStateOf(0f) }
+    val toneSliderValue = rememberSaveable { mutableFloatStateOf(0f) }
+    val ambientNoiseReductionSliderValue = rememberSaveable { mutableFloatStateOf(0f) }
     val conversationBoostEnabled = rememberSaveable { mutableStateOf(false) }
-    val leftEQ = rememberSaveable { mutableStateOf(FloatArray(8)) }
-    val rightEQ = rememberSaveable { mutableStateOf(FloatArray(8)) }
+    val leftEQ = rememberSaveable(
+        saver = androidx.compose.runtime.saveable.Saver(
+            save = { it.value.toList() },
+            restore = { mutableStateOf(it.toFloatArray()) }
+        )
+    ) { mutableStateOf(FloatArray(8)) }
+    val rightEQ = rememberSaveable(
+        saver = androidx.compose.runtime.saveable.Saver(
+            save = { it.value.toList() },
+            restore = { mutableStateOf(it.toFloatArray()) }
+        )
+    ) { mutableStateOf(FloatArray(8)) }
     val ownVoiceAmplification = rememberSaveable { mutableFloatStateOf(0.5f) }
 
-    val initialized = rememberSaveable { mutableStateOf(false) }
-
-    val hearingAidSettings = remember { mutableStateOf(
-        HearingAidSettings(
-            leftEQ = leftEQ.value,
-            rightEQ = rightEQ.value,
-            leftAmplification = 0f,
-            rightAmplification = 0f,
-            leftTone = 0f,
-            rightTone = 0f,
-            leftConversationBoost = false,
-            rightConversationBoost = false,
-            leftAmbientNoiseReduction = 0f,
-            rightAmbientNoiseReduction = 0f,
-            netAmplification = 0f,
-            balance = 0f,
-            ownVoiceAmplification = 0f
+    var earToneSettings by remember {
+        mutableStateOf(
+            EarToneSettings(
+                leftTone = 0f,
+                rightTone = 0f,
+                leftConversationBoost = false,
+                rightConversationBoost = false,
+                leftAmbientNoiseReduction = 0f,
+                rightAmbientNoiseReduction = 0f,
+            )
         )
-    ) }
+    }
+    var userEdited by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.hearingAidData) {
         parseHearingAidSettingsResponse(state.hearingAidData)?.let { parsed ->
-            amplificationSliderValue.floatValue = parsed.netAmplification
-            balanceSliderValue.floatValue = parsed.balance
+            val amplification = splitEarAmplifications(parsed.leftAmplification, parsed.rightAmplification)
+            amplificationSliderValue.floatValue = amplification.netAmplification
+            balanceSliderValue.floatValue = amplification.balance
             toneSliderValue.floatValue = parsed.leftTone
             ambientNoiseReductionSliderValue.floatValue = parsed.leftAmbientNoiseReduction
             conversationBoostEnabled.value = parsed.leftConversationBoost
             leftEQ.value = parsed.leftEQ.copyOf()
             rightEQ.value = parsed.rightEQ.copyOf()
             ownVoiceAmplification.floatValue = parsed.ownVoiceAmplification
-            initialized.value = true
+            earToneSettings = EarToneSettings(
+                leftTone = parsed.leftTone,
+                rightTone = parsed.rightTone,
+                leftConversationBoost = parsed.leftConversationBoost,
+                rightConversationBoost = parsed.rightConversationBoost,
+                leftAmbientNoiseReduction = parsed.leftAmbientNoiseReduction,
+                rightAmbientNoiseReduction = parsed.rightAmbientNoiseReduction,
+            )
+            userEdited = false
         }
     }
 
     LaunchedEffect(
+        userEdited,
         amplificationSliderValue.floatValue,
         balanceSliderValue.floatValue,
         toneSliderValue.floatValue,
@@ -123,24 +141,28 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
         ambientNoiseReductionSliderValue.floatValue,
         ownVoiceAmplification.floatValue
     ) {
-        if (!initialized.value) return@LaunchedEffect
-        hearingAidSettings.value = HearingAidSettings(
+        if (!userEdited) return@LaunchedEffect
+        val amps = combineEarAmplifications(
+            amplificationSliderValue.floatValue,
+            balanceSliderValue.floatValue,
+        )
+        val hearingAidSettings = HearingAidSettings(
             leftEQ = leftEQ.value,
             rightEQ = rightEQ.value,
-            leftAmplification = amplificationSliderValue.floatValue + if (balanceSliderValue.floatValue < 0) -balanceSliderValue.floatValue else 0f,
-            rightAmplification = amplificationSliderValue.floatValue + if (balanceSliderValue.floatValue > 0) balanceSliderValue.floatValue else 0f,
-            leftTone = toneSliderValue.floatValue,
-            rightTone = toneSliderValue.floatValue,
-            leftConversationBoost = conversationBoostEnabled.value,
-            rightConversationBoost = conversationBoostEnabled.value,
-            leftAmbientNoiseReduction = ambientNoiseReductionSliderValue.floatValue,
-            rightAmbientNoiseReduction = ambientNoiseReductionSliderValue.floatValue,
+            leftAmplification = amps.left,
+            rightAmplification = amps.right,
+            leftTone = earToneSettings.leftTone,
+            rightTone = earToneSettings.rightTone,
+            leftConversationBoost = earToneSettings.leftConversationBoost,
+            rightConversationBoost = earToneSettings.rightConversationBoost,
+            leftAmbientNoiseReduction = earToneSettings.leftAmbientNoiseReduction,
+            rightAmbientNoiseReduction = earToneSettings.rightAmbientNoiseReduction,
             netAmplification = amplificationSliderValue.floatValue,
             balance = balanceSliderValue.floatValue,
             ownVoiceAmplification = ownVoiceAmplification.floatValue
         )
-        Log.d(TAG, "Updated settings: ${hearingAidSettings.value}")
-        sendHearingAidSettings(state.hearingAidData, hearingAidSettings.value, debounceJob, viewModel::setATTCharacteristicValue)
+        Log.d(TAG, "Updated settings: $hearingAidSettings")
+        sendHearingAidSettings(state.hearingAidData, hearingAidSettings, debounceJob, viewModel::setATTCharacteristicValue)
     }
 
     val m3eEnabled = LocalDesignSystem.current != DesignSystem.Apple
@@ -163,6 +185,7 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
             value = amplificationSliderValue.floatValue,
             onValueChange = {
                 amplificationSliderValue.floatValue = it
+                userEdited = true
             },
             startIcon = "􀊥",
             endIcon = "􀊩",
@@ -178,10 +201,11 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
 
         StyledSlider(
             label = stringResource(R.string.balance),
-            valueRange = -1f..1f,
+            valueRange = -2f..2f,
             value = balanceSliderValue.floatValue,
             onValueChange = {
                 balanceSliderValue.floatValue = it
+                userEdited = true
             },
             snapPoints = listOf(-1f, 0f, 1f),
             startLabel = stringResource(R.string.left),
@@ -195,6 +219,8 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
             value = toneSliderValue.floatValue,
             onValueChange = {
                 toneSliderValue.floatValue = it
+                earToneSettings = earToneSettings.withLeftTone(it)
+                userEdited = true
             },
             startLabel = stringResource(R.string.darker),
             endLabel = stringResource(R.string.brighter),
@@ -207,6 +233,8 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
             value = ambientNoiseReductionSliderValue.floatValue,
             onValueChange = {
                 ambientNoiseReductionSliderValue.floatValue = it
+                earToneSettings = earToneSettings.withLeftAmbientNoiseReduction(it)
+                userEdited = true
             },
             startLabel = stringResource(R.string.less),
             endLabel = stringResource(R.string.more),
@@ -216,7 +244,11 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
         StyledToggle(
             label = stringResource(R.string.conversation_boost),
             checked = conversationBoostEnabled.value,
-            onCheckedChange = { conversationBoostEnabled.value = it },
+            onCheckedChange = {
+                conversationBoostEnabled.value = it
+                earToneSettings = earToneSettings.withLeftConversationBoost(it)
+                userEdited = true
+            },
             description = stringResource(R.string.conversation_boost_description)
         )
 

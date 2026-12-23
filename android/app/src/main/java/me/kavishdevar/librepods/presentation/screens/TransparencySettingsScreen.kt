@@ -50,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +74,9 @@ import me.kavishdevar.librepods.data.parseTransparencySettingsResponse
 import me.kavishdevar.librepods.data.sendTransparencySettings
 import me.kavishdevar.librepods.presentation.components.StyledSlider
 import me.kavishdevar.librepods.presentation.components.StyledToggle
+import me.kavishdevar.librepods.presentation.settings.EarToneSettings
+import me.kavishdevar.librepods.presentation.settings.combineEarAmplifications
+import me.kavishdevar.librepods.presentation.settings.splitEarAmplifications
 import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
 import me.kavishdevar.librepods.presentation.viewmodel.AirPodsViewModel
@@ -122,6 +126,26 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
                 restore = { mutableStateOf(it.toFloatArray()) }
             )
         ) { mutableStateOf(FloatArray(8)) }
+        val rightEQ = rememberSaveable(
+            saver = Saver(
+                save = { it.value.toList() },
+                restore = { mutableStateOf(it.toFloatArray()) }
+            )
+        ) { mutableStateOf(FloatArray(8)) }
+        var ownVoiceAmplification by remember { mutableStateOf<Float?>(null) }
+        var earToneSettings by remember {
+            mutableStateOf(
+                EarToneSettings(
+                    leftTone = 0f,
+                    rightTone = 0f,
+                    leftConversationBoost = false,
+                    rightConversationBoost = false,
+                    leftAmbientNoiseReduction = 0f,
+                    rightAmbientNoiseReduction = 0f,
+                )
+            )
+        }
+        var userEdited by remember { mutableStateOf(false) }
         val phoneMediaEQ = rememberSaveable(
             saver = Saver(
                 save = { it.value.toList() },
@@ -129,29 +153,8 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
             )
         ) { mutableStateOf(FloatArray(8) { 0.5f }) }
 
-        val initialized = rememberSaveable { mutableStateOf(false) }
-
-        val transparencySettings = remember {
-            mutableStateOf(
-                TransparencySettings(
-                    enabled = enabled.value,
-                    leftEQ = eq.value,
-                    rightEQ = eq.value,
-                    leftAmplification = amplificationSliderValue.floatValue + (0.5f - balanceSliderValue.floatValue) * amplificationSliderValue.floatValue * 2,
-                    rightAmplification = amplificationSliderValue.floatValue + (balanceSliderValue.floatValue - 0.5f) * amplificationSliderValue.floatValue * 2,
-                    leftTone = toneSliderValue.floatValue,
-                    rightTone = toneSliderValue.floatValue,
-                    leftConversationBoost = conversationBoostEnabled.value,
-                    rightConversationBoost = conversationBoostEnabled.value,
-                    leftAmbientNoiseReduction = ambientNoiseReductionSliderValue.floatValue,
-                    rightAmbientNoiseReduction = ambientNoiseReductionSliderValue.floatValue,
-                    netAmplification = amplificationSliderValue.floatValue,
-                    balance = balanceSliderValue.floatValue
-                )
-            )
-        }
-
         LaunchedEffect(
+            userEdited,
             enabled.value,
             amplificationSliderValue.floatValue,
             balanceSliderValue.floatValue,
@@ -160,40 +163,58 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
             ambientNoiseReductionSliderValue.floatValue,
             eq.value
         ) {
-            if (!initialized.value) return@LaunchedEffect
-            transparencySettings.value = TransparencySettings(
+            if (!userEdited) return@LaunchedEffect
+            val amps = combineEarAmplifications(
+                amplificationSliderValue.floatValue,
+                balanceSliderValue.floatValue,
+            )
+            val transparencySettings = TransparencySettings(
                 enabled = enabled.value,
                 leftEQ = eq.value,
-                rightEQ = eq.value,
-                leftAmplification = amplificationSliderValue.floatValue + if (balanceSliderValue.floatValue < 0) -balanceSliderValue.floatValue else 0f,
-                rightAmplification = amplificationSliderValue.floatValue + if (balanceSliderValue.floatValue > 0) balanceSliderValue.floatValue else 0f,
-                leftTone = toneSliderValue.floatValue,
-                rightTone = toneSliderValue.floatValue,
-                leftConversationBoost = conversationBoostEnabled.value,
-                rightConversationBoost = conversationBoostEnabled.value,
-                leftAmbientNoiseReduction = ambientNoiseReductionSliderValue.floatValue,
-                rightAmbientNoiseReduction = ambientNoiseReductionSliderValue.floatValue,
+                rightEQ = rightEQ.value,
+                leftAmplification = amps.left,
+                rightAmplification = amps.right,
+                leftTone = earToneSettings.leftTone,
+                rightTone = earToneSettings.rightTone,
+                leftConversationBoost = earToneSettings.leftConversationBoost,
+                rightConversationBoost = earToneSettings.rightConversationBoost,
+                leftAmbientNoiseReduction = earToneSettings.leftAmbientNoiseReduction,
+                rightAmbientNoiseReduction = earToneSettings.rightAmbientNoiseReduction,
                 netAmplification = amplificationSliderValue.floatValue,
-                balance = balanceSliderValue.floatValue
+                balance = balanceSliderValue.floatValue,
+                ownVoiceAmplification = ownVoiceAmplification
             )
-            Log.d("TransparencySettings", "Updated settings: ${transparencySettings.value}")
-            sendTransparencySettings(viewModel::setATTCharacteristicValue, transparencySettings.value)
+            Log.d("TransparencySettings", "Updated settings: $transparencySettings")
+            sendTransparencySettings(viewModel::setATTCharacteristicValue, transparencySettings)
         }
 
         LaunchedEffect(state.transparencyData) {
             val parsedSettings = parseTransparencySettingsResponse(data = state.transparencyData) ?: return@LaunchedEffect
             Log.d(TAG, "Initial transparency settings: $parsedSettings")
+            val amplification = splitEarAmplifications(
+                parsedSettings.leftAmplification,
+                parsedSettings.rightAmplification,
+            )
             enabled.value = parsedSettings.enabled
-            amplificationSliderValue.floatValue = parsedSettings.netAmplification
-            balanceSliderValue.floatValue = parsedSettings.balance
+            amplificationSliderValue.floatValue = amplification.netAmplification
+            balanceSliderValue.floatValue = amplification.balance
             toneSliderValue.floatValue = parsedSettings.leftTone
-            ambientNoiseReductionSliderValue.floatValue =
-                parsedSettings.leftAmbientNoiseReduction
+            ambientNoiseReductionSliderValue.floatValue = parsedSettings.leftAmbientNoiseReduction
             conversationBoostEnabled.value = parsedSettings.leftConversationBoost
             if (!eq.value.contentEquals(parsedSettings.leftEQ)) {
                 eq.value = parsedSettings.leftEQ.copyOf()
             }
-            initialized.value = true
+            rightEQ.value = parsedSettings.rightEQ.copyOf()
+            ownVoiceAmplification = parsedSettings.ownVoiceAmplification
+            earToneSettings = EarToneSettings(
+                leftTone = parsedSettings.leftTone,
+                rightTone = parsedSettings.rightTone,
+                leftConversationBoost = parsedSettings.leftConversationBoost,
+                rightConversationBoost = parsedSettings.rightConversationBoost,
+                leftAmbientNoiseReduction = parsedSettings.leftAmbientNoiseReduction,
+                rightAmbientNoiseReduction = parsedSettings.rightAmbientNoiseReduction,
+            )
+            userEdited = false
         }
 
         if (state.vendorIdHook) {
@@ -201,7 +222,10 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
                 label = stringResource(R.string.transparency_mode),
                 checked = enabled.value,
                 description = stringResource(R.string.customize_transparency_mode_description),
-                onCheckedChange = { enabled.value = it }
+                onCheckedChange = {
+                    enabled.value = it
+                    userEdited = true
+                }
             )
             Spacer(modifier = Modifier.height(4.dp))
             StyledSlider(
@@ -210,6 +234,7 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
                 value = amplificationSliderValue.floatValue,
                 onValueChange = {
                     amplificationSliderValue.floatValue = it
+                    userEdited = true
                 },
                 startIcon = "􀊥",
                 endIcon = "􀊩",
@@ -218,10 +243,11 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
 
             StyledSlider(
                 label = stringResource(R.string.balance),
-                valueRange = -1f..1f,
+                valueRange = -2f..2f,
                 value = balanceSliderValue.floatValue,
                 onValueChange = {
                     balanceSliderValue.floatValue = it
+                    userEdited = true
                 },
                 snapPoints = listOf(-1f, 0f, 1f),
                 startLabel = stringResource(R.string.left),
@@ -235,6 +261,8 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
                 value = toneSliderValue.floatValue,
                 onValueChange = {
                     toneSliderValue.floatValue = it
+                    earToneSettings = earToneSettings.withLeftTone(it)
+                    userEdited = true
                 },
                 startLabel = stringResource(R.string.darker),
                 endLabel = stringResource(R.string.brighter),
@@ -247,6 +275,8 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
                 value = ambientNoiseReductionSliderValue.floatValue,
                 onValueChange = {
                     ambientNoiseReductionSliderValue.floatValue = it
+                    earToneSettings = earToneSettings.withLeftAmbientNoiseReduction(it)
+                    userEdited = true
                 },
                 startLabel = stringResource(R.string.less),
                 endLabel = stringResource(R.string.more),
@@ -257,7 +287,11 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
                 label = stringResource(R.string.conversation_boost),
                 checked = conversationBoostEnabled.value,
                 description = stringResource(R.string.conversation_boost_description),
-                onCheckedChange = { conversationBoostEnabled.value = it }
+                onCheckedChange = {
+                    conversationBoostEnabled.value = it
+                    earToneSettings = earToneSettings.withLeftConversationBoost(it)
+                    userEdited = true
+                }
             )
 
             Text(
@@ -302,6 +336,7 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
                                 val newEQ = eq.value.copyOf()
                                 newEQ[i] = eqValue.floatValue
                                 eq.value = newEQ
+                                userEdited = true
                             },
                             valueRange = 0f..100f,
                             modifier = Modifier

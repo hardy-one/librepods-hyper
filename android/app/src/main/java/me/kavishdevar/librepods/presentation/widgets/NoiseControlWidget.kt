@@ -25,7 +25,10 @@ import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
+import android.util.TypedValue
+import android.view.View
 import android.widget.RemoteViews
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.bluetooth.AACPManager
@@ -38,6 +41,9 @@ class NoiseControlWidget : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
+        val service = ServiceManager.getService()
+        val preferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
         val views = RemoteViews(context.packageName, R.layout.listening_mode_widget)
 
         val offIntent = Intent(context, NoiseControlWidget::class.java).apply {
@@ -73,7 +79,55 @@ class NoiseControlWidget : AppWidgetProvider() {
             R.id.widget_anc_button,
             PendingIntent.getBroadcast(context, 3, ancIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         )
-        ServiceManager.getService()?.updateNoiseControlWidget()
+
+        val ancStatus = service?.getANC() ?: 0
+        val allowOffModeValue = service?.aacpManager?.controlCommandStatusList
+            ?.find { it.identifier == AACPManager.Companion.ControlCommandIdentifiers.ALLOW_OFF_OPTION }
+        val allowOffMode =
+            allowOffModeValue?.value?.takeIf { it.isNotEmpty() }?.get(0) == 0x01.toByte() ||
+                preferences.getBoolean("off_listening_mode", true)
+
+        views.setInt(
+            R.id.widget_off_button,
+            "setBackgroundResource",
+            if (ancStatus == 1) R.drawable.widget_button_checked_shape_start else R.drawable.widget_button_shape_start
+        )
+        views.setInt(
+            R.id.widget_transparency_button,
+            "setBackgroundResource",
+            if (ancStatus == 3) (if (allowOffMode) R.drawable.widget_button_checked_shape_middle else R.drawable.widget_button_checked_shape_start) else (if (allowOffMode) R.drawable.widget_button_shape_middle else R.drawable.widget_button_shape_start)
+        )
+        views.setInt(
+            R.id.widget_adaptive_button,
+            "setBackgroundResource",
+            if (ancStatus == 4) R.drawable.widget_button_checked_shape_middle else R.drawable.widget_button_shape_middle
+        )
+        views.setInt(
+            R.id.widget_anc_button,
+            "setBackgroundResource",
+            if (ancStatus == 2) R.drawable.widget_button_checked_shape_end else R.drawable.widget_button_shape_end
+        )
+        views.setViewVisibility(
+            R.id.widget_off_button, if (allowOffMode) View.VISIBLE else View.GONE
+        )
+        val density = context.resources.displayMetrics.density
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            views.setViewLayoutMargin(
+                R.id.widget_transparency_button,
+                RemoteViews.MARGIN_START,
+                if (allowOffMode) 2f else 12f,
+                TypedValue.COMPLEX_UNIT_DIP
+            )
+        } else {
+            views.setViewPadding(
+                R.id.widget_transparency_button,
+                ((if (allowOffMode) 2f else 12f) * density).toInt(),
+                (12f * density).toInt(),
+                (2f * density).toInt(),
+                (12f * density).toInt()
+            )
+        }
+
         appWidgetManager.updateAppWidget(appWidgetIds, views)
     }
 
@@ -89,7 +143,7 @@ class NoiseControlWidget : AppWidgetProvider() {
                 return
             }
 
-             service.aacpManager
+            service.aacpManager
                 .sendControlCommand(
                     AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE.value,
                     mode.toByte()

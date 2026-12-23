@@ -57,7 +57,9 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
@@ -89,6 +91,7 @@ import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.highlight.Highlight
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.presentation.components.StyledButton
@@ -157,25 +160,17 @@ fun EqualizerScreen(
             )
         }
 
-        LaunchedEffect(offsets) {
-            snapshotFlow {
-                Triple(
-                    offsets[0].floatValue,
-                    offsets[1].floatValue,
-                    offsets[2].floatValue
-                )
-            }
-                .debounce(100.milliseconds) // cool, should've been using this since the very beginning
-                .collect { (lowF, midF, highF) ->
-                    val low =
-                        100 - ((lowF / (2 * maxOffset) + 0.5f) * 100).roundToInt()
-                    val mid =
-                        100 - ((midF / (2 * maxOffset) + 0.5f) * 100).roundToInt()
-                    val high =
-                        100 - ((highF / (2 * maxOffset) + 0.5f) * 100).roundToInt()
-
-                    setCustomEq(low, mid, high)
-                }
+        var userEditVersion by remember { mutableIntStateOf(0) }
+        LaunchedEffect(userEditVersion) {
+            if (userEditVersion == 0) return@LaunchedEffect
+            delay(100)
+            val low =
+                100 - ((offsets[0].floatValue / (2 * maxOffset) + 0.5f) * 100).roundToInt()
+            val mid =
+                100 - ((offsets[1].floatValue / (2 * maxOffset) + 0.5f) * 100).roundToInt()
+            val high =
+                100 - ((offsets[2].floatValue / (2 * maxOffset) + 0.5f) * 100).roundToInt()
+            setCustomEq(low, mid, high)
         }
 
         Spacer(modifier = Modifier.height(topPadding))
@@ -211,7 +206,8 @@ fun EqualizerScreen(
                 EqualizerCard(
                     lowOffset = offsets[0],
                     midOffset = offsets[1],
-                    highOffset = offsets[2]
+                    highOffset = offsets[2],
+                    onUserEdit = { userEditVersion++ }
                 )
 
                 val resetButtonEnabled = remember { derivedStateOf { !offsets.all { it.floatValue == 0f } } }
@@ -221,6 +217,7 @@ fun EqualizerScreen(
                         offsets[0].floatValue = 0f
                         offsets[1].floatValue = 0f
                         offsets[2].floatValue = 0f
+                        userEditVersion++
                     },
                     backdrop = rememberLayerBackdrop(),
                     modifier = Modifier.fillMaxWidth(),
@@ -244,7 +241,8 @@ fun EqualizerScreen(
 fun EqualizerCard(
     lowOffset: MutableState<Float>,
     midOffset: MutableState<Float>,
-    highOffset: MutableState<Float>
+    highOffset: MutableState<Float>,
+    onUserEdit: () -> Unit = {}
 ) {
     val height = 200.dp
     val maxOffset = with(LocalDensity.current) { height.toPx() } / 2
@@ -705,6 +703,7 @@ fun EqualizerCard(
                                                             )
                                                     }
                                                 }
+                                                onUserEdit()
                                             },
                                             onDragStarted = {
                                                 pressed.value = true
