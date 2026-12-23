@@ -36,7 +36,11 @@ import me.kavishdevar.librepods.services.ServiceManager
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 object MediaController {
+    private const val PREF_CA_SAVED_VOLUME = "ca_saved_volume_baseline"
+    private val volumeGuard = ConversationAwarenessVolumeGuard()
     private var initialVolume: Int? = null
+    private var volumeTransitionRunnable: Runnable? = null
+    private val caTimeoutRunnable = Runnable { onConversationAwarenessTimeout() }
     private lateinit var audioManager: AudioManager
     var iPausedTheMedia = false
     var userPlayedTheMedia = false
@@ -138,6 +142,17 @@ object MediaController {
         }
 
         sharedPreferences.registerOnSharedPreferenceChangeListener(preferenceChangeListener)
+
+        val persistedBaseline = if (sharedPreferences.contains(PREF_CA_SAVED_VOLUME)) {
+            sharedPreferences.getInt(PREF_CA_SAVED_VOLUME, -1).takeIf { it > 0 }
+        } else null
+        val currentVolume = this.audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        volumeGuard.restoreSavedBaseline(persistedBaseline, currentVolume)?.let { baseline ->
+            Log.w("MediaController", "Recovering un-restored conversation awareness baseline $baseline from $currentVolume")
+            smoothVolumeTransition(currentVolume, baseline)
+            if (conversationAwarenessPauseMusic) sendPlay()
+            clearSavedBaselineAndTimeout()
+        }
 
         audioManager.registerAudioPlaybackCallback(cb, handler)
     }
@@ -298,6 +313,7 @@ object MediaController {
         }
         pausedWhileTakingOver = false
         userPlayedTheMedia = false
+        stopSpeaking()
     }
 
     @Synchronized
@@ -419,52 +435,145 @@ object MediaController {
 
     @Synchronized
     fun startSpeaking() {
-        Log.d("MediaController", "Starting speaking max vol: ${audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}, current vol: ${audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)}, conversationAwarenessVolume: $conversationAwarenessVolume, relativeVolume: $relativeVolume")
+        if (!this::audioManager.isInitialized) return
+        val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val alreadyActive = volumeGuard.isActive
+        volumeGuard.onSpeaking(current, SystemClock.uptimeMillis())
+        if (volumeGuard.isManualEndLatched) {
+            handler.removeCallbacks(caTimeoutRunnable)
+            return
+        }
+        scheduleConversationAwarenessTimeout()
 
-        if (initialVolume == null) {
-            initialVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-            Log.d("MediaController", "Initial Volume: $initialVolume")
-            val targetVolume = if (relativeVolume) {
-                (initialVolume!! * conversationAwarenessVolume / 100)
-            } else if (initialVolume!! > (audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) * conversationAwarenessVolume / 100)) {
-                (audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) * conversationAwarenessVolume / 100)
-            } else {
-                initialVolume!!
-            }
-            smoothVolumeTransition(initialVolume!!, targetVolume)
+        if (!alreadyActive) {
+            initialVolume = current
+            sharedPreferences.edit().putInt(PREF_CA_SAVED_VOLUME, current).apply()
+            Log.d("MediaController", "Starting speaking baseline: $current, conversationAwarenessVolume: $conversationAwarenessVolume, relativeVolume: $relativeVolume")
+            val targetVolume = volumeGuard.targetForDuck(
+                current,
+                audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
+                conversationAwarenessVolume,
+                relativeVolume
+            ) ?: current
+            smoothVolumeTransition(current, targetVolume)
             if (conversationAwarenessPauseMusic) {
                 sendPause(force = true)
             }
+        } else {
+            // Re-entering or resuming speech within the same session: cancel any pending release and re-apply ducking.
+            cancelVolumeTransition()
+            val targetVolume = volumeGuard.targetForDuck(
+                current,
+                audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
+                conversationAwarenessVolume,
+                relativeVolume
+            ) ?: current
+            if (current > targetVolume) {
+                smoothVolumeTransition(current, targetVolume)
+            }
         }
-        Log.d("MediaController", "Initial Volume: $initialVolume")
+    }
+
+    @Synchronized
+    fun onConversationAwarenessStatus(status: Byte) {
+        if (!this::audioManager.isInitialized) return
+        val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        volumeGuard.onStatus(status, current, SystemClock.uptimeMillis())
+        if (ConversationAwarenessVolumeGuard.isSpeakingStatus(status)) {
+            startSpeaking()
+            return
+        }
+        val target = volumeGuard.release(current)
+        if (target != null) {
+            finishConversationAwarenessRelease(current, target)
+        } else {
+            clearSavedBaselineAndTimeout()
+        }
     }
 
     @Synchronized
     fun stopSpeaking() {
-        Log.d("MediaController", "Stopping speaking, initialVolume: $initialVolume")
-        if (initialVolume != null) {
-            smoothVolumeTransition(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC), initialVolume!!)
-            if (conversationAwarenessPauseMusic) {
-                sendPlay()
-            }
-            initialVolume = null
+        if (!this::audioManager.isInitialized) return
+        val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val target = volumeGuard.release(current) ?: run {
+            clearSavedBaselineAndTimeout()
+            return
+        }
+        finishConversationAwarenessRelease(current, target)
+    }
+
+    /** Manual end via stem press-and-hold: restore volume and suppress re-duck until speech ends. */
+    @Synchronized
+    fun endSpeakingManually() {
+        if (!this::audioManager.isInitialized) return
+        val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val target = volumeGuard.endManually(current)
+        Log.d("MediaController", "Manual conversation awareness end: current=$current, target=$target")
+        if (target != null) {
+            finishConversationAwarenessRelease(current, target)
+        } else {
+            clearSavedBaselineAndTimeout()
         }
     }
 
+    private fun finishConversationAwarenessRelease(current: Int, target: Int) {
+        Log.d("MediaController", "Restoring conversation awareness volume $current -> $target")
+        cancelVolumeTransition()
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        clearSavedBaselineAndTimeout()
+        initialVolume = null
+        if (conversationAwarenessPauseMusic) {
+            sendPlay()
+        }
+    }
+
+    private fun clearSavedBaselineAndTimeout() {
+        handler.removeCallbacks(caTimeoutRunnable)
+        if (this::sharedPreferences.isInitialized) {
+            sharedPreferences.edit().remove(PREF_CA_SAVED_VOLUME).apply()
+        }
+    }
+
+    private fun scheduleConversationAwarenessTimeout() {
+        handler.removeCallbacks(caTimeoutRunnable)
+        handler.postDelayed(caTimeoutRunnable, ConversationAwarenessVolumeGuard.DEFAULT_TIMEOUT_MS)
+    }
+
+    private fun onConversationAwarenessTimeout() {
+        if (!this::audioManager.isInitialized || !volumeGuard.isActive) return
+        val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val target = volumeGuard.onTimeout(current, SystemClock.uptimeMillis())
+        if (target != null) {
+            Log.w("MediaController", "Conversation awareness timeout; restoring volume $current -> $target")
+            finishConversationAwarenessRelease(current, target)
+        }
+    }
+
+    private fun cancelVolumeTransition() {
+        volumeTransitionRunnable?.let { handler.removeCallbacks(it) }
+        volumeTransitionRunnable = null
+    }
+
     private fun smoothVolumeTransition(fromVolume: Int, toVolume: Int) {
+        cancelVolumeTransition()
+        if (fromVolume == toVolume) return
         Log.d("MediaController", "Smooth volume transition from $fromVolume to $toVolume")
         val step = if (fromVolume < toVolume) 1 else -1
         val delay = 50L
         var currentVolume = fromVolume
 
-        handler.post(object : Runnable {
+        val runnable = object : Runnable {
             override fun run() {
                 if (currentVolume != toVolume) {
                     currentVolume += step
                     audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, currentVolume, 0)
                     handler.postDelayed(this, delay)
+                } else {
+                    volumeTransitionRunnable = null
                 }
             }
-        })
+        }
+        volumeTransitionRunnable = runnable
+        handler.post(runnable)
     }
 }

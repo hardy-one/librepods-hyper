@@ -1131,11 +1131,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     setPackage(packageName)
                 })
 
-                if (conversationAwarenessNotification.status == 1.toByte() || conversationAwarenessNotification.status == 2.toByte()) {
-                    MediaController.startSpeaking()
-                } else if (conversationAwarenessNotification.status == 6.toByte() ||conversationAwarenessNotification.status == 8.toByte() || conversationAwarenessNotification.status == 9.toByte()) {
-                    MediaController.stopSpeaking()
-                }
+                MediaController.onConversationAwarenessStatus(conversationAwarenessNotification.status)
 
                 Log.d(
                     "AirPodsParser",
@@ -1343,6 +1339,11 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     "AirPodsParser",
                     "Stem press received: $stemPressType on $bud, cameraActive: $cameraActive, cameraAction: ${config.cameraAction}"
                 )
+                // Press-and-hold ending ends an active conversation-awareness session
+                // (restoring volume), alongside the configured stem action.
+                if (stemPressType == AACPManager.Companion.StemPressType.LONG_PRESS) {
+                    MediaController.endSpeakingManually()
+                }
                 if (cameraActive && config.cameraAction != null && stemPressType == config.cameraAction) {
                         Runtime.getRuntime().exec(arrayOf("su", "-c", "input keyevent 27"))
                 } else {
