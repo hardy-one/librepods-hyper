@@ -123,6 +123,7 @@ import me.kavishdevar.librepods.presentation.widgets.NoiseControlWidget
 import me.kavishdevar.librepods.utils.GestureDetector
 import me.kavishdevar.librepods.utils.HeadTracking
 import me.kavishdevar.librepods.utils.MediaController
+import me.kavishdevar.librepods.utils.PerDeviceNameCache
 import me.kavishdevar.librepods.utils.SystemApisUtils
 import me.kavishdevar.librepods.utils.SystemApisUtils.DEVICE_TYPE_UNTETHERED_HEADSET
 import me.kavishdevar.librepods.utils.SystemApisUtils.METADATA_COMPANION_APP
@@ -425,6 +426,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     private lateinit var sharedPreferencesLogs: SharedPreferences
     private lateinit var sharedPreferences: SharedPreferences
+    private lateinit var deviceNameCache: PerDeviceNameCache
     private val packetLogKey = "packet_log"
     private val _packetLogsFlow = MutableStateFlow<Set<String>>(emptySet())
     val packetLogsFlow: StateFlow<Set<String>> get() = _packetLogsFlow
@@ -439,6 +441,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     lateinit var bleManager: BLEManager
 
     companion object {
+        private const val PREF_DEVICE_NAMES_BY_MAC = "device_names_by_mac_v1"
         init {
             System.loadLibrary("bluetooth_socket")
         }
@@ -582,6 +585,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         _packetLogsFlow.value = inMemoryLogs.toSet()
 
         sharedPreferences = getSharedPreferences("settings", MODE_PRIVATE)
+        deviceNameCache = PerDeviceNameCache.fromJson(
+            sharedPreferences.getString(PREF_DEVICE_NAMES_BY_MAC, null)
+        )
         initializeConfig()
 
         aacpManager = AACPManager()
@@ -885,26 +891,16 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         intent.getParcelableExtra("device") as BluetoothDevice?
                     }
 
-                    if (config.deviceName == "AirPods" && device?.name != null) {
-                        config.deviceName = device?.name ?: "AirPods"
-                        sharedPreferences.edit { putString("name", config.deviceName) }
-                    }
+                    val target = device ?: return
+                    applyDeviceSwitch(target)
+                    val mac = target.address
 
 //                    Log.d("AirPodsCrossDevice", CrossDevice.isAvailable.toString())
 //                    if (!CrossDevice.isAvailable) {
-                    Log.d(TAG, "${config.deviceName} connected")
-                    device?.let { connectedDevice ->
-                        routingScope.launch(Dispatchers.IO) {
-                            val bluetoothManager = getSystemService(BluetoothManager::class.java)
-                            connectToSocket(bluetoothManager.adapter, connectedDevice)
-                        }
-                    }
-                    Log.d(TAG, "Setting metadata")
-                    setMetadatas(device!!)
-//                    isConnectedLocally = true
-                    macAddress = device!!.address
-                    sharedPreferences.edit {
-                        putString("mac_address", macAddress)
+                    Log.d(TAG, "${config.deviceName} connected (mac=$mac)")
+                    routingScope.launch(Dispatchers.IO) {
+                        val bluetoothManager = getSystemService(BluetoothManager::class.java)
+                        connectToSocket(bluetoothManager.adapter, target)
                     }
 //                    }
 
@@ -1261,9 +1257,20 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     "AirPodsParser",
                     "Device Information: name: ${deviceInformation.name}, modelNumber: ${deviceInformation.modelNumber}, manufacturer: ${deviceInformation.manufacturer}, serialNumber: ${deviceInformation.serialNumber}, version1: ${deviceInformation.version1}, version2: ${deviceInformation.version2}, hardwareRevision: ${deviceInformation.hardwareRevision}, updaterIdentifier: ${deviceInformation.updaterIdentifier}, leftSerialNumber: ${deviceInformation.leftSerialNumber}, rightSerialNumber: ${deviceInformation.rightSerialNumber}, version3: ${deviceInformation.version3}"
                 )
+                val currentSocket = BluetoothConnectionManager.aacpSocket
+                val sourceAddress = currentSocket?.remoteDevice?.address
+                if (sourceAddress == null || !deviceNameCache.onDeviceInformation(
+                        sourceAddress, deviceInformation.name, deviceInformation.modelNumber, deviceInformation.serialNumber
+                    )
+                ) {
+                    Log.w(TAG, "Ignoring device information from non-current session (source=$sourceAddress, current=${deviceNameCache.currentMac})")
+                    return
+                }
+                val resolvedName = sharedPreferences.getString("airpods_name", "") ?: ""
                 // Store in SharedPreferences
                 sharedPreferences.edit {
-                    putString("name", deviceInformation.name)
+                    putString("name", deviceInformation.name.ifBlank { resolvedName.ifBlank { config.deviceName } })
+                    putString(PREF_DEVICE_NAMES_BY_MAC, deviceNameCache.toJson())
                     putString("airpods_model_number", deviceInformation.modelNumber)
                     putString("airpods_manufacturer", deviceInformation.manufacturer)
                     putString("airpods_serial_number", deviceInformation.serialNumber)
@@ -1275,8 +1282,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     putString("airpods_hardware_revision", deviceInformation.hardwareRevision)
                     putString("airpods_updater_identifier", deviceInformation.updaterIdentifier)
                 }
+                val effectiveName = deviceInformation.name.ifBlank { config.deviceName }
+                config.deviceName = effectiveName
                 // Update config
-                config.airpodsName = deviceInformation.name
+                config.airpodsName = effectiveName
                 config.airpodsModelNumber = deviceInformation.modelNumber
                 config.airpodsManufacturer = deviceInformation.manufacturer
                 config.airpodsSerialNumber = deviceInformation.serialNumber
@@ -2787,6 +2796,48 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         Log.d(TAG, "Broadcast battery level $batteryUnified% to system")
     }
 
+    @SuppressLint("MissingPermission")
+    private fun applyDeviceSwitch(d: BluetoothDevice) {
+        val (resolvedName, changed, knownModel) = deviceNameCache.onDeviceConnected(
+            d.address, d.name, sharedPreferences.getString("airpods_model_number", "") ?: ""
+        )
+        macAddress = d.address
+        config.deviceName = resolvedName
+        if (changed) {
+            airpodsInstance = null
+            config.airpodsName = resolvedName
+            config.airpodsModelNumber = knownModel
+            if (knownModel.isEmpty()) {
+                config.airpodsSerialNumber = ""
+                config.airpodsLeftSerialNumber = ""
+                config.airpodsRightSerialNumber = ""
+            }
+        }
+        sharedPreferences.edit {
+            putString("name", resolvedName)
+            putString("mac_address", macAddress)
+            putString("airpods_model_number", knownModel)
+        }
+        updateNotificationContent(true, resolvedName, batteryNotification.getBattery())
+        if (knownModel.isNotEmpty()) {
+            val model = AirPodsModels.getModelByModelNumber(knownModel)
+            if (model != null) {
+                airpodsInstance = AirPodsInstance(
+                    name = resolvedName,
+                    model = model,
+                    actualModelNumber = knownModel,
+                    serialNumber = config.airpodsSerialNumber,
+                    leftSerialNumber = config.airpodsLeftSerialNumber,
+                    rightSerialNumber = config.airpodsRightSerialNumber,
+                    version1 = config.airpodsVersion1,
+                    version2 = config.airpodsVersion2,
+                    version3 = config.airpodsVersion3,
+                )
+                setMetadatas(d)
+            }
+        }
+    }
+
     private fun setMetadatas(d: BluetoothDevice) {
         if (checkSelfPermission("android.permission.BLUETOOTH_PRIVILEGED") != PackageManager.PERMISSION_GRANTED) {
             Log.d(TAG, "no permission BLUETOOTH_PRIVILEGED, returning")
@@ -3340,11 +3391,14 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         adapter: BluetoothAdapter, device: BluetoothDevice, manual: Boolean = false
     ) {
         if (destroyed) return
-        if (BluetoothConnectionManager.aacpSocket?.isConnected == true) {
-            Log.d(TAG, "AACP socket is already connected, skipping duplicate request")
+        if (BluetoothConnectionManager.aacpSocket?.isConnected == true &&
+            BluetoothConnectionManager.aacpSocket?.remoteDevice?.address == device.address
+        ) {
+            Log.d(TAG, "AACP socket is already connected to ${device.address}, skipping duplicate request")
+            applyDeviceSwitch(device)
             return
         }
-        BluetoothConnectionManager.aacpSocket?.let { finishAacpSession(it, "stale socket") }
+        BluetoothConnectionManager.aacpSocket?.let { finishAacpSession(it, "switching device to ${device.address}") }
         Log.d(TAG, "<LogCollector:Start> Connecting to socket")
         val uuid: ParcelUuid = ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a")
 //        if (!isConnectedLocally) {
@@ -3465,7 +3519,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 }
                 return
             }
+            if (device.address != deviceNameCache.currentMac) {
+                Log.w(TAG, "Discarding socket for stale device ${device.address} (active=${deviceNameCache.currentMac})")
+                finishAacpSession(socket, "superseded by another device")
+                return
+            }
             this@AirPodsService.device = device
+            applyDeviceSwitch(device)
             socket.let {
                 aacpManager.sendPacket(aacpManager.createHandshakePacket())
                 aacpManager.sendSetFeatureFlagsPacket()
@@ -3841,7 +3901,11 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         if (config.deviceName != name) {
             config.deviceName = name
             device?.alias = name
-            sharedPreferences.edit { putString("name", name) }
+            deviceNameCache.onRenamed(name)
+            sharedPreferences.edit {
+                putString("name", name)
+                putString(PREF_DEVICE_NAMES_BY_MAC, deviceNameCache.toJson())
+            }
         }
 
         updateNotificationContent(true, name, batteryNotification.getBattery())
