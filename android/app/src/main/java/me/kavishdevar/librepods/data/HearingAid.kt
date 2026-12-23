@@ -137,54 +137,83 @@ fun parseHearingAidSettingsResponse(data: ByteArray): HearingAidSettings? {
     )
 }
 
+/** How long after the last user edit device echoes are ignored so they cannot snap sliders back. */
+const val DEVICE_ECHO_GRACE_MILLIS = 1500L
+
+fun shouldApplyDeviceEcho(
+    userEdited: Boolean,
+    lastEditAtMillis: Long,
+    nowMillis: Long,
+    graceMillis: Long = DEVICE_ECHO_GRACE_MILLIS,
+): Boolean = !userEdited || nowMillis - lastEditAtMillis >= graceMillis
+
+fun buildHearingAidSettingsPacket(
+    currentData: ByteArray,
+    hearingAidSettings: HearingAidSettings
+): ByteArray? {
+    if (currentData.size < 104) return null
+    val data = currentData.copyOf()
+    val buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+
+    // for some reason
+    buffer.put(2, 0x64)
+
+    // Left EQ
+    for (i in 0..7) {
+        buffer.putFloat(4 + i * 4, hearingAidSettings.leftEQ[i])
+    }
+
+    // Left ear adjustments
+    buffer.putFloat(36, hearingAidSettings.leftAmplification)
+    buffer.putFloat(40, hearingAidSettings.leftTone)
+    buffer.putFloat(44, if (hearingAidSettings.leftConversationBoost) 1.0f else 0.0f)
+    buffer.putFloat(48, hearingAidSettings.leftAmbientNoiseReduction)
+
+    // Right EQ
+    for (i in 0..7) {
+        buffer.putFloat(52 + i * 4, hearingAidSettings.rightEQ[i])
+    }
+
+    // Right ear adjustments
+    buffer.putFloat(84, hearingAidSettings.rightAmplification)
+    buffer.putFloat(88, hearingAidSettings.rightTone)
+    buffer.putFloat(92, if (hearingAidSettings.rightConversationBoost) 1.0f else 0.0f)
+    buffer.putFloat(96, hearingAidSettings.rightAmbientNoiseReduction)
+
+    // Own voice amplification
+    buffer.putFloat(100, hearingAidSettings.ownVoiceAmplification)
+
+    return data
+}
+
+/** Builds and sends immediately; used by the debounced screen flow and its onDispose flush. */
+fun sendHearingAidSettingsNow(
+    currentData: ByteArray,
+    hearingAidSettings: HearingAidSettings,
+    sender: (ATTHandles, ByteArray) -> Unit
+): Boolean {
+    val packet = buildHearingAidSettingsPacket(currentData, hearingAidSettings) ?: return false
+    Log.d(TAG, "Sending updated settings: ${packet.joinToString(" ") { String.format("%02X", it) }}")
+    sender(ATTHandles.HEARING_AID, packet)
+    return true
+}
+
 fun sendHearingAidSettings(
     currentData: ByteArray,
     hearingAidSettings: HearingAidSettings,
     debounceJob: MutableState<Job?>,
     sender: (ATTHandles, ByteArray) -> Unit
 ) {
+    // Snapshot the base packet at call time so later state mutations cannot affect this send.
+    val snapshotData = currentData.copyOf()
     debounceJob.value?.cancel()
     debounceJob.value = CoroutineScope(Dispatchers.IO).launch {
         delay(100.milliseconds)
         try {
-            Log.d(TAG, "Current data before update: ${currentData.joinToString(" ") { String.format("%02X", it) }}")
-            if (currentData.size < 104) {
-                Log.w(TAG, "Current data size ${currentData.size} too small, cannot send settings")
-                return@launch
+            Log.d(TAG, "Current data before update: ${snapshotData.joinToString(" ") { String.format("%02X", it) }}")
+            if (!sendHearingAidSettingsNow(snapshotData, hearingAidSettings, sender)) {
+                Log.w(TAG, "Current data size ${snapshotData.size} too small, cannot send settings")
             }
-            val buffer = ByteBuffer.wrap(currentData).order(ByteOrder.LITTLE_ENDIAN)
-
-            // for some reason
-            buffer.put(2, 0x64)
-
-            // Left EQ
-            for (i in 0..7) {
-                buffer.putFloat(4 + i * 4, hearingAidSettings.leftEQ[i])
-            }
-
-            // Left ear adjustments
-            buffer.putFloat(36, hearingAidSettings.leftAmplification)
-            buffer.putFloat(40, hearingAidSettings.leftTone)
-            buffer.putFloat(44, if (hearingAidSettings.leftConversationBoost) 1.0f else 0.0f)
-            buffer.putFloat(48, hearingAidSettings.leftAmbientNoiseReduction)
-
-            // Right EQ
-            for (i in 0..7) {
-                buffer.putFloat(52 + i * 4, hearingAidSettings.rightEQ[i])
-            }
-
-            // Right ear adjustments
-            buffer.putFloat(84, hearingAidSettings.rightAmplification)
-            buffer.putFloat(88, hearingAidSettings.rightTone)
-            buffer.putFloat(92, if (hearingAidSettings.rightConversationBoost) 1.0f else 0.0f)
-            buffer.putFloat(96, hearingAidSettings.rightAmbientNoiseReduction)
-
-            // Own voice amplification
-            buffer.putFloat(100, hearingAidSettings.ownVoiceAmplification)
-
-            Log.d(TAG, "Sending updated settings: ${currentData.joinToString(" ") { String.format("%02X", it) }}")
-
-            sender(ATTHandles.HEARING_AID, currentData)
         } catch (e: IOException) {
             e.printStackTrace()
         }

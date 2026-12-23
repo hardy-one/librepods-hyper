@@ -52,6 +52,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
@@ -59,9 +60,10 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,7 +75,6 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -93,7 +94,12 @@ import com.kyant.backdrop.highlight.Highlight
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.onEach
+import java.util.concurrent.atomic.AtomicReference
 import me.kavishdevar.librepods.R
+import me.kavishdevar.librepods.data.shouldApplyDeviceEcho
 import me.kavishdevar.librepods.presentation.components.StyledButton
 import me.kavishdevar.librepods.presentation.components.StyledList
 import me.kavishdevar.librepods.presentation.components.StyledListItem
@@ -107,6 +113,14 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 
+
+/** Convert a 0..100 custom EQ value into a vertical drag offset. */
+internal fun eqValueToOffset(value: Int, maxOffset: Float): Float =
+    maxOffset + (-maxOffset - maxOffset) * (value.coerceIn(0, 100).toFloat() / 100f)
+
+/** Convert a vertical drag offset back into a 0..100 custom EQ value. */
+internal fun offsetToEqValue(offset: Float, maxOffset: Float): Int =
+    (100 - ((offset / (2 * maxOffset) + 0.5f) * 100).roundToInt()).coerceIn(0, 100)
 @Composable
 fun EqualizerRoute(viewModel: AirPodsViewModel) {
     val state by viewModel.uiState.collectAsState()
@@ -142,6 +156,10 @@ fun EqualizerScreen(
     val customEq = state.customEq
 
     val scrollState = rememberScrollState()
+    var userEdited by remember { mutableStateOf(false) }
+    var lastEditAtMillis by remember { mutableLongStateOf(0L) }
+    val pendingEq = remember { AtomicReference<Triple<Int, Int, Int>?>(null) }
+    val latestSetCustomEq = rememberUpdatedState(setCustomEq)
 
     Column(
         modifier = Modifier
@@ -152,31 +170,62 @@ fun EqualizerScreen(
         val height = 200.dp
         val maxOffset = with(LocalDensity.current) { height.toPx() } / 2
 
-        val offsets = remember(state.customEq) {
+        val offsets = remember(maxOffset) {
             listOf(
-                mutableFloatStateOf(lerp(maxOffset, -maxOffset, customEq.low.toFloat() / 100)),
-                mutableFloatStateOf(lerp(maxOffset, -maxOffset, customEq.mid.toFloat() / 100)),
-                mutableFloatStateOf(lerp(maxOffset, -maxOffset, customEq.high.toFloat() / 100))
+                mutableFloatStateOf(eqValueToOffset(customEq.low, maxOffset)),
+                mutableFloatStateOf(eqValueToOffset(customEq.mid, maxOffset)),
+                mutableFloatStateOf(eqValueToOffset(customEq.high, maxOffset))
             )
         }
 
-        var userEditVersion by remember { mutableIntStateOf(0) }
-        LaunchedEffect(userEditVersion) {
-            if (userEditVersion == 0) return@LaunchedEffect
-            delay(100)
-            val low =
-                100 - ((offsets[0].floatValue / (2 * maxOffset) + 0.5f) * 100).roundToInt()
-            val mid =
-                100 - ((offsets[1].floatValue / (2 * maxOffset) + 0.5f) * 100).roundToInt()
-            val high =
-                100 - ((offsets[2].floatValue / (2 * maxOffset) + 0.5f) * 100).roundToInt()
-            setCustomEq(low, mid, high)
+        fun markEdited() {
+            userEdited = true
+            lastEditAtMillis = System.currentTimeMillis()
+        }
+
+        LaunchedEffect(state.customEq) {
+            if (!shouldApplyDeviceEcho(userEdited, lastEditAtMillis, System.currentTimeMillis())) {
+                return@LaunchedEffect
+            }
+            userEdited = false
+            offsets[0].floatValue = eqValueToOffset(customEq.low, maxOffset)
+            offsets[1].floatValue = eqValueToOffset(customEq.mid, maxOffset)
+            offsets[2].floatValue = eqValueToOffset(customEq.high, maxOffset)
+        }
+
+        LaunchedEffect(Unit) {
+            snapshotFlow {
+                if (!userEdited) {
+                    null
+                } else {
+                    Triple(
+                        offsetToEqValue(offsets[0].floatValue, maxOffset),
+                        offsetToEqValue(offsets[1].floatValue, maxOffset),
+                        offsetToEqValue(offsets[2].floatValue, maxOffset)
+                    )
+                }
+            }
+                .filterNotNull()
+                .distinctUntilChanged()
+                .onEach { pendingEq.set(it) }
+                .debounce(100.milliseconds)
+                .collect { eq ->
+                    pendingEq.compareAndSet(eq, null)
+                    latestSetCustomEq.value(eq.first, eq.second, eq.third)
+                }
+        }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                pendingEq.getAndSet(null)?.let { eq ->
+                    latestSetCustomEq.value(eq.first, eq.second, eq.third)
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(topPadding))
 
         val enabled = customEq.isEnabled()
-
         StyledList {
             StyledListItem(
                 name = stringResource(R.string.recommended),
@@ -207,7 +256,7 @@ fun EqualizerScreen(
                     lowOffset = offsets[0],
                     midOffset = offsets[1],
                     highOffset = offsets[2],
-                    onUserEdit = { userEditVersion++ }
+                    onUserEdit = { markEdited() }
                 )
 
                 val resetButtonEnabled = remember { derivedStateOf { !offsets.all { it.floatValue == 0f } } }
@@ -217,7 +266,7 @@ fun EqualizerScreen(
                         offsets[0].floatValue = 0f
                         offsets[1].floatValue = 0f
                         offsets[2].floatValue = 0f
-                        userEditVersion++
+                        markEdited()
                     },
                     backdrop = rememberLayerBackdrop(),
                     modifier = Modifier.fillMaxWidth(),

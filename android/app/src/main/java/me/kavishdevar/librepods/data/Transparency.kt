@@ -139,41 +139,51 @@ fun parseTransparencySettingsResponse(data: ByteArray): TransparencySettings? {
     )
 }
 
-private var debounceJob: Job? = null
+fun buildTransparencySettingsPacket(transparencySettings: TransparencySettings): ByteArray {
+    val buffer = ByteBuffer.allocate(
+        if (transparencySettings.ownVoiceAmplification != null) 104 else 100
+    ).order(ByteOrder.LITTLE_ENDIAN)
+
+    buffer.putFloat(if (transparencySettings.enabled) 1.0f else 0.0f)
+
+    for (eq in transparencySettings.leftEQ) {
+        buffer.putFloat(eq)
+    }
+    buffer.putFloat(transparencySettings.leftAmplification)
+    buffer.putFloat(transparencySettings.leftTone)
+    buffer.putFloat(if (transparencySettings.leftConversationBoost) 1.0f else 0.0f)
+    buffer.putFloat(transparencySettings.leftAmbientNoiseReduction)
+
+    for (eq in transparencySettings.rightEQ) {
+        buffer.putFloat(eq)
+    }
+    buffer.putFloat(transparencySettings.rightAmplification)
+    buffer.putFloat(transparencySettings.rightTone)
+    buffer.putFloat(if (transparencySettings.rightConversationBoost) 1.0f else 0.0f)
+    buffer.putFloat(transparencySettings.rightAmbientNoiseReduction)
+
+    if (transparencySettings.ownVoiceAmplification != null) {
+        buffer.putFloat(transparencySettings.ownVoiceAmplification)
+    }
+
+    return buffer.array()
+}
+
+/** Builds and sends immediately; used by the debounced screen flow and its onDispose flush. */
+fun sendTransparencySettingsNow(
+    writer: (ATTHandles, ByteArray) -> Unit,
+    transparencySettings: TransparencySettings
+) {
+    writer(ATTHandles.TRANSPARENCY, buildTransparencySettingsPacket(transparencySettings))
+}
 
 fun sendTransparencySettings(writer: (ATTHandles, ByteArray) -> Unit, transparencySettings: TransparencySettings) {
-    debounceJob?.cancel()
-    debounceJob = CoroutineScope(Dispatchers.IO).launch {
+    // Each call owns its debounce coroutine; no shared module-level job can cancel another
+    // ViewModel's or page instance's pending write.
+    CoroutineScope(Dispatchers.IO).launch {
         delay(100)
         try {
-            val buffer = ByteBuffer.allocate(
-                if (transparencySettings.ownVoiceAmplification != null) 104 else 100
-            ).order(ByteOrder.LITTLE_ENDIAN)
-
-            buffer.putFloat(if (transparencySettings.enabled) 1.0f else 0.0f)
-
-            for (eq in transparencySettings.leftEQ) {
-                buffer.putFloat(eq)
-            }
-            buffer.putFloat(transparencySettings.leftAmplification)
-            buffer.putFloat(transparencySettings.leftTone)
-            buffer.putFloat(if (transparencySettings.leftConversationBoost) 1.0f else 0.0f)
-            buffer.putFloat(transparencySettings.leftAmbientNoiseReduction)
-
-            for (eq in transparencySettings.rightEQ) {
-                buffer.putFloat(eq)
-            }
-            buffer.putFloat(transparencySettings.rightAmplification)
-            buffer.putFloat(transparencySettings.rightTone)
-            buffer.putFloat(if (transparencySettings.rightConversationBoost) 1.0f else 0.0f)
-            buffer.putFloat(transparencySettings.rightAmbientNoiseReduction)
-
-            if (transparencySettings.ownVoiceAmplification != null) {
-                buffer.putFloat(transparencySettings.ownVoiceAmplification)
-            }
-
-            val data = buffer.array()
-            writer(ATTHandles.TRANSPARENCY, data)
+            sendTransparencySettingsNow(writer, transparencySettings)
         } catch (e: IOException) {
             e.printStackTrace()
         }
