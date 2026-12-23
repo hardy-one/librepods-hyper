@@ -1,6 +1,7 @@
 import java.util.Properties
 
-val appVersionName = "1.0.0-rc4"
+val appVersionName = rootProject.extra["appVersionName"] as String
+val appVersionCode = rootProject.extra["appVersionCode"] as Int
 
 plugins {
     alias(libs.plugins.android.application)
@@ -52,7 +53,7 @@ android {
     defaultConfig {
         applicationId = "me.kavishdevar.librepods"
         targetSdk = 37
-        versionCode = 65
+        versionCode = appVersionCode
         versionName = appVersionName
     }
     buildTypes {
@@ -179,6 +180,7 @@ aboutLibraries {
 val releaseDir = rootProject.file("../release")
 
 val collect = tasks.register<Copy>("collectReleaseArtifacts") {
+    description = "Collects release artifacts into a single directory."
 
     dependsOn(
         "assembleFossRelease",
@@ -190,19 +192,15 @@ val collect = tasks.register<Copy>("collectReleaseArtifacts") {
 
     from(layout.buildDirectory.dir("outputs/apk/foss/release")) {
         include("*.apk")
-        rename(".*", "LibrePods-Hyper-FOSS-v$appVersionName-release.apk")
+        rename(".*", "LibrePods-Hyper-FOSS-v$appVersionName-$appVersionCode-release.apk")
     }
 
     from(layout.buildDirectory.dir("outputs/apk/foss/debug")) {
         include("*.apk")
-        rename(".*", "LibrePods-Hyper-FOSS-v$appVersionName-debug.apk")
+        rename(".*", "LibrePods-Hyper-FOSS-v$appVersionName-$appVersionCode-debug.apk")
     }
 
     from(layout.buildDirectory.dir("outputs/bundle/playRelease")) {
         include("*.aab")
     }
-}
-
-tasks.register("packageReleaseArtifacts") {
-    dependsOn(collect)
 }

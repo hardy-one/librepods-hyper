@@ -372,7 +372,7 @@ fun NewControlCenterDialogContent(
                 initialMode = NoiseControlMode.TRANSPARENCY
             }
             currentAncMode = initialMode
-            isConvAwarenessEnabled = sharedPreferences.getBoolean("conversational_awareness", true)
+            isConvAwarenessEnabled = sharedPreferences.getBoolean("conversation_awareness", true)
             Log.d("QSActivity", "Initial ANC: $currentAncMode, ConvAware: $isConvAwarenessEnabled")
         }
 
@@ -589,7 +589,7 @@ fun NewControlCenterDialogContent(
                                 ) {
                                     Icon(
                                         painter = painterResource(id = R.drawable.airpods),
-                                        contentDescription = stringResource(R.string.conversational_awareness),
+                                        contentDescription = stringResource(R.string.conversation_awareness),
                                         tint = Color.White,
                                         modifier = Modifier.size(32.dp)
                                     )
@@ -598,7 +598,7 @@ fun NewControlCenterDialogContent(
                                 Spacer(modifier = Modifier.height(8.dp))
 
                                 Text(
-                                    text = stringResource(R.string.conversational_awareness_short),
+                                    text = stringResource(R.string.conversation_awareness_short),
                                     color = Color.White,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
