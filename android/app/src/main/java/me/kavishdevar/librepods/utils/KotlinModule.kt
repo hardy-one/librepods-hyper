@@ -551,20 +551,10 @@ class KotlinModule: XposedModule() {
             null
         }
 
-        if (address != null) {
-            if (address.equals(xiaomiBattery?.address, ignoreCase = true)) {
-                return true
-            }
-        }
-
         val savedAddress = try {
             getRemotePreferences("me.kavishdevar.librepods").getString("mac_address", "")
         } catch (_: Throwable) {
             ""
-        }
-
-        if (!savedAddress.isNullOrBlank() && address.equals(savedAddress, ignoreCase = true)) {
-            return true
         }
 
         val name = try {
@@ -579,8 +569,14 @@ class KotlinModule: XposedModule() {
             null
         }
 
-        return name?.contains("AirPods", ignoreCase = true) == true ||
-                alias?.contains("AirPods", ignoreCase = true) == true
+        // Once a MAC is known, never fall back to the name: that would suppress other nearby AirPods.
+        return AirPodsAddressMatcher.looksLikeAirPods(
+            address = address,
+            name = name,
+            alias = alias,
+            confirmedAddress = xiaomiBattery?.address,
+            savedAddress = savedAddress
+        )
     }
 
     private fun isNullOrZeroUuid(uuid: ParcelUuid?): Boolean {

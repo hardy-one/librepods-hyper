@@ -121,7 +121,7 @@ class MainActivity : ComponentActivity() {
         if (boundToService) {
             boundToService = false
             try {
-                unbindService(connection)
+                applicationContext.unbindService(connection)
                 Log.d("MainActivity", "Unbound service")
             } catch (e: Exception) {
                 Log.e("MainActivity", "Error while unbinding service: $e")

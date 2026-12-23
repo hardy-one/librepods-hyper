@@ -32,7 +32,9 @@ import android.view.View
 import android.widget.RemoteViews
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.bluetooth.AACPManager
+import me.kavishdevar.librepods.services.AirPodsService
 import me.kavishdevar.librepods.services.ServiceManager
+import me.kavishdevar.librepods.services.ACTION_SET_ANC_MODE_FROM_WIDGET
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 class NoiseControlWidget : AppWidgetProvider() {
@@ -139,7 +141,16 @@ class NoiseControlWidget : AppWidgetProvider() {
             val service = ServiceManager.getService()
 
             if (service == null) {
-                Log.w("NoiseControlWidget", "Service unavailable")
+                Log.d("NoiseControlWidget", "Service unavailable, starting AirPodsService for ANC mode $mode")
+                val serviceIntent = Intent(context, AirPodsService::class.java).apply {
+                    action = ACTION_SET_ANC_MODE_FROM_WIDGET
+                    putExtra("ANC_MODE", mode)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(serviceIntent)
+                } else {
+                    context.startService(serviceIntent)
+                }
                 return
             }
 
