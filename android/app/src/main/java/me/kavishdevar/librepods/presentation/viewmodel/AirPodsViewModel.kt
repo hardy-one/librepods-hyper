@@ -351,8 +351,8 @@ class AirPodsViewModel(
     private fun applyPremiumStatus(status: PremiumStatus) {
         if (status.clearExpiredPremium) {
             sharedPreferences.edit {
-                remove("premium_expiry_time")
-                remove("foss_upgraded")
+                me.kavishdevar.librepods.presentation.settings.expiredPremiumKeysToRemove(BuildConfig.PLAY_BUILD)
+                    .forEach { key -> remove(key) }
             }
         }
         status.persistExpiryMillis?.let { expiry ->

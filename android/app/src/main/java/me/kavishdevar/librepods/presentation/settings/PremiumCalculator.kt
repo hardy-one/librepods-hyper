@@ -80,3 +80,15 @@ fun computeEffectivePremium(
         timeUntilFossExpiryMillis = 0L,
     )
 }
+
+/**
+ * Keys to remove from SharedPreferences when an expired temporary Premium entitlement is cleared.
+ * FOSS builds must never drop `foss_upgraded`: it is the permanent unlock flag, not an expiry.
+ * Play builds may also drop the FOSS->Play migration marker because Play Billing is authoritative.
+ */
+fun expiredPremiumKeysToRemove(playBuild: Boolean): List<String> =
+    if (playBuild) {
+        listOf("premium_expiry_time", "foss_upgraded")
+    } else {
+        listOf("premium_expiry_time")
+    }

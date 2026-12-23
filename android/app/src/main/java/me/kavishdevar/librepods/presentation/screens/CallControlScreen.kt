@@ -16,7 +16,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +31,21 @@ import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
 import me.kavishdevar.librepods.presentation.viewmodel.AirPodsViewModel
 
+
+/**
+ * CALL_MANAGEMENT_CONFIG byte[1]: `0x03` => mute/unmute is single press, `0x02` => mute/unmute
+ * is double press. [flipped] is true when byte[1] == 0x02.
+ */
+internal fun isSinglePressAction(actionIsMuteUnmute: Boolean, flipped: Boolean): Boolean =
+    actionIsMuteUnmute == !flipped
+
+/**
+ * Callback argument expected by AppNavGraph: `true` writes byte[1]=0x02 (mute/unmute is press
+ * twice), `false` writes byte[1]=0x03 (mute/unmute is press once). Depends only on the edited
+ * action and the tapped gesture, never on a possibly stale echoed device state.
+ */
+internal fun callControlFlippedValue(actionIsMuteUnmute: Boolean, selectedIsPressOnce: Boolean): Boolean =
+    actionIsMuteUnmute != selectedIsPressOnce
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CallControlScreen(viewModel: AirPodsViewModel, action: String, onCallControlValueChanged: (Boolean) -> Unit) {
@@ -57,10 +71,14 @@ fun CallControlScreen(viewModel: AirPodsViewModel, action: String, onCallControl
     val pressTwiceText = stringResource(R.string.press_twice)
     val muteUnmuteText = stringResource(R.string.mute_unmute)
 
-    val singlePressAction = if ((action == muteUnmuteText) == !flipped) pressOnceText else pressTwiceText
+    val actionIsMuteUnmute = action == muteUnmuteText
+    val singlePressAction = if (isSinglePressAction(actionIsMuteUnmute, flipped)) pressOnceText else pressTwiceText
 
-    val pressOnceIsAction by remember { derivedStateOf { singlePressAction == pressOnceText } }
-    val flippedValue = action != muteUnmuteText
+    // Derived directly from collected state on every recomposition: no keyless `remember`.
+    val pressOnceIsAction = singlePressAction == pressOnceText
+    // Semantic mapping: selecting "Press Once" assigns that gesture to the edited action.
+    val pressOnceFlippedValue = callControlFlippedValue(actionIsMuteUnmute, selectedIsPressOnce = true)
+    val pressTwiceFlippedValue = callControlFlippedValue(actionIsMuteUnmute, selectedIsPressOnce = false)
 
     Column(
         modifier = Modifier
@@ -77,7 +95,7 @@ fun CallControlScreen(viewModel: AirPodsViewModel, action: String, onCallControl
                 name = pressOnceText,
                 selected = pressOnceIsAction,
                 onClick = {
-                    onCallControlValueChanged(flippedValue)
+                    onCallControlValueChanged(pressOnceFlippedValue)
                 }
             )
 
@@ -85,7 +103,7 @@ fun CallControlScreen(viewModel: AirPodsViewModel, action: String, onCallControl
                 name = pressTwiceText,
                 selected = !pressOnceIsAction,
                 onClick = {
-                    onCallControlValueChanged(!flippedValue)
+                    onCallControlValueChanged(pressTwiceFlippedValue)
                 }
             )
         }
