@@ -141,7 +141,9 @@ class ATTManagerv2 {
     fun disconnected() {
         characteristicList.clear()
         stopReader()
-        val socket = BluetoothConnectionManager.attSocket?: return
+        responseQueues.clear()
+        val socket = BluetoothConnectionManager.attSocket ?: return
+        BluetoothConnectionManager.attSocket = null
         try {
             socket.close()
         } catch (e: Exception) {
@@ -173,10 +175,8 @@ class ATTManagerv2 {
                 val opcode = data[0]
                 Log.d(TAG, "pdu received ${data.joinToString(" ") { String.format("%02X", it) }}")
 
-                val queue = responseQueues.computeIfAbsent(opcode) { LinkedBlockingQueue() }
-                queue.offer(data)
-
                 if (opcode == 0x1B.toByte()) {
+                    // Notification PDUs are unsolicited: never enqueue them for a response waiter.
                     if (data.size >= 3) {
                         val handle = data[1]
                         val value = if (data.size > 3) data.copyOfRange(3, data.size) else ByteArray(0)
@@ -189,6 +189,9 @@ class ATTManagerv2 {
                     } else {
                         Log.w(TAG, "notification PDU too short: ${data.joinToString(" ") { String.format("%02X", it) }}")
                     }
+                } else {
+                    val queue = responseQueues.computeIfAbsent(opcode) { LinkedBlockingQueue() }
+                    queue.offer(data)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "error in reader loop: ${e.message}", e)

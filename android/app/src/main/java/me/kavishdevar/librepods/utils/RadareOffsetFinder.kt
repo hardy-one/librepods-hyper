@@ -60,6 +60,14 @@ class RadareOffsetFinder(context: Context) {
             "/system_ext/lib64/libbluetooth_qti.so"
         )
 
+        internal fun singleQuoteShellArg(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+        internal fun buildRabinEnvSetup(currentLdLibraryPath: String, currentPath: String): String {
+            val ldLibraryPath = singleQuoteShellArg("$RADARE2_LIB_PATH:$currentLdLibraryPath")
+            val path = singleQuoteShellArg("$BUSYBOX_PATH:$RADARE2_BIN_PATH:$currentPath")
+            return "export LD_LIBRARY_PATH=$ldLibraryPath; export PATH=$path"
+        }
+
         fun findBluetoothLibraryPath(): String? {
             for (path in LIBRARY_PATHS) {
                 if (File(path).exists()) {
@@ -428,12 +436,10 @@ class RadareOffsetFinder(context: Context) {
         try {
             @Suppress("LocalVariableName") val currentLD_LIBRARY_PATH = ProcessBuilder().command("su", "-c", "printenv LD_LIBRARY_PATH").start().inputStream.bufferedReader().readText().trim()
             val currentPATH = ProcessBuilder().command("su", "-c", "printenv PATH").start().inputStream.bufferedReader().readText().trim()
-            val envSetup = """
-                export LD_LIBRARY_PATH="$RADARE2_LIB_PATH:$currentLD_LIBRARY_PATH"
-                export PATH="$BUSYBOX_PATH:$RADARE2_BIN_PATH:$currentPATH"
-            """.trimIndent()
+            val envSetup = buildRabinEnvSetup(currentLD_LIBRARY_PATH, currentPATH)
+            val safeLibraryPath = singleQuoteShellArg(libraryPath)
 
-            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E $libraryPath | grep fcr_chk_chan"
+            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E $safeLibraryPath | grep fcr_chk_chan"
             Log.d(TAG, "Running command: $command")
 
             val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
@@ -486,7 +492,7 @@ class RadareOffsetFinder(context: Context) {
 
     private suspend fun findAndSaveL2cuProcessCfgReqOffset(libraryPath: String, envSetup: String) = withContext(Dispatchers.IO) {
         try {
-            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E $libraryPath | grep l2cu_process_our_cfg_req"
+            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E ${singleQuoteShellArg(libraryPath)} | grep l2cu_process_our_cfg_req"
             Log.d(TAG, "Running command: $command")
 
             val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
@@ -531,7 +537,7 @@ class RadareOffsetFinder(context: Context) {
 
     private suspend fun findAndSaveL2cCsmConfigOffset(libraryPath: String, envSetup: String) = withContext(Dispatchers.IO) {
         try {
-            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E $libraryPath | grep l2c_csm_config"
+            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E ${singleQuoteShellArg(libraryPath)} | grep l2c_csm_config"
             Log.d(TAG, "Running command: $command")
 
             val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
@@ -576,7 +582,7 @@ class RadareOffsetFinder(context: Context) {
 
     private suspend fun findAndSaveL2cuSendPeerInfoReqOffset(libraryPath: String, envSetup: String) = withContext(Dispatchers.IO) {
         try {
-            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E $libraryPath | grep l2cu_send_peer_info_req"
+            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E ${singleQuoteShellArg(libraryPath)} | grep l2cu_send_peer_info_req"
             Log.d(TAG, "Running command: $command")
 
             val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
@@ -621,7 +627,7 @@ class RadareOffsetFinder(context: Context) {
 
     private suspend fun findAndSaveSdpOffset(libraryPath: String, envSetup: String) = withContext(Dispatchers.IO) {
         try {
-            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E $libraryPath | grep DmSetLocalDiRecord"
+            val command = "$envSetup && $RADARE2_BIN_PATH/rabin2 -q -E ${singleQuoteShellArg(libraryPath)} | grep DmSetLocalDiRecord"
             Log.d(TAG, "Running command: $command")
 
             val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
@@ -739,10 +745,7 @@ class RadareOffsetFinder(context: Context) {
 
             @Suppress("LocalVariableName") val currentLD_LIBRARY_PATH = ProcessBuilder().command("su", "-c", "printenv LD_LIBRARY_PATH").start().inputStream.bufferedReader().readText().trim()
             val currentPATH = ProcessBuilder().command("su", "-c", "printenv PATH").start().inputStream.bufferedReader().readText().trim()
-            val envSetup = """
-                export LD_LIBRARY_PATH="$RADARE2_LIB_PATH:$currentLD_LIBRARY_PATH"
-                export PATH="$BUSYBOX_PATH:$RADARE2_BIN_PATH:$currentPATH"
-            """.trimIndent()
+            val envSetup = buildRabinEnvSetup(currentLD_LIBRARY_PATH, currentPATH)
 
             findAndSaveSdpOffset(libraryPath, envSetup)
 

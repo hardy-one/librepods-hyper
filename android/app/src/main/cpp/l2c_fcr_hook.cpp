@@ -255,6 +255,42 @@ static uintptr_t getModuleBase(const char *name) {
 
 enum class SymbolMatch { Substring, Prefix, Exact };
 
+static bool validSectionTable(const std::vector<uint8_t> &elf, const Elf64_Ehdr *eh,
+                              const Elf64_Shdr **out_shdr, const char **out_shstr) {
+    if (elf.size() < sizeof(Elf64_Ehdr)) return false;
+    if (eh->e_shoff == 0 || eh->e_shnum == 0 || eh->e_shstrndx >= eh->e_shnum) return false;
+    if (eh->e_shentsize < sizeof(Elf64_Shdr)) return false;
+    if (eh->e_shoff > elf.size() ||
+        static_cast<uint64_t>(eh->e_shnum) > (elf.size() - eh->e_shoff) / eh->e_shentsize) {
+        return false;
+    }
+    auto *shdr = reinterpret_cast<const Elf64_Shdr *>(elf.data() + eh->e_shoff);
+    const Elf64_Shdr &shstr_hdr = shdr[eh->e_shstrndx];
+    if (shstr_hdr.sh_offset > elf.size() || shstr_hdr.sh_size > elf.size() - shstr_hdr.sh_offset) {
+        return false;
+    }
+    *out_shdr = shdr;
+    *out_shstr = reinterpret_cast<const char *>(elf.data() + shstr_hdr.sh_offset);
+    return true;
+}
+
+static bool validSectionBounds(const std::vector<uint8_t> &elf, const Elf64_Shdr &section,
+                               size_t entry_size, const uint8_t **out_data, size_t *out_count) {
+    if (section.sh_offset > elf.size() || section.sh_size > elf.size() - section.sh_offset) return false;
+    if (entry_size == 0 || section.sh_size % entry_size != 0) return false;
+    *out_data = elf.data() + section.sh_offset;
+    *out_count = section.sh_size / entry_size;
+    return true;
+}
+
+static bool validStringName(const std::vector<uint8_t> &elf, const char *strings,
+                            uint64_t shstr_offset, uint64_t shstr_size, uint32_t name_offset) {
+    if (name_offset >= shstr_size) return false;
+    const char *start = strings + name_offset;
+    const char *limit = reinterpret_cast<const char *>(elf.data() + shstr_offset + shstr_size);
+    return memchr(start, '\0', static_cast<size_t>(limit - start)) != nullptr;
+}
+
 static bool matchesSymbol(std::string_view name, std::string_view pattern, SymbolMatch match) {
     switch (match) {
         case SymbolMatch::Substring: return name.find(pattern) != std::string_view::npos;
@@ -270,17 +306,24 @@ findSymbolOffsetDynsym(const std::vector<uint8_t> &elf, const char *pattern,
 
     LOGI("findSymbolOffsetDynsym called with %s", pattern);
 
+    if (elf.size() < sizeof(Elf64_Ehdr)) return 0;
     auto *eh = reinterpret_cast<const Elf64_Ehdr *>(elf.data());
-    auto *shdr = reinterpret_cast<const Elf64_Shdr *>(
-            elf.data() + eh->e_shoff);
-
-    const char *shstr = reinterpret_cast<const char *>(
-            elf.data() + shdr[eh->e_shstrndx].sh_offset);
+    const Elf64_Shdr *shdr = nullptr;
+    const char *shstr = nullptr;
+    if (!validSectionTable(elf, eh, &shdr, &shstr)) {
+        LOGE("findSymbolOffsetDynsym: invalid ELF section table");
+        return 0;
+    }
+    const Elf64_Shdr &shstr_hdr = shdr[eh->e_shstrndx];
 
     const Elf64_Shdr *dynsym = nullptr;
     const Elf64_Shdr *dynstr = nullptr;
 
     for (int i = 0; i < eh->e_shnum; ++i) {
+        if (!validStringName(elf, shstr, shstr_hdr.sh_offset, shstr_hdr.sh_size, shdr[i].sh_name)) {
+            LOGE("findSymbolOffsetDynsym: section name out of bounds");
+            return 0;
+        }
         const char *secname = shstr + shdr[i].sh_name;
 
         if (!strcmp(secname, ".dynsym"))
@@ -294,18 +337,24 @@ findSymbolOffsetDynsym(const std::vector<uint8_t> &elf, const char *pattern,
         return 0;
     }
 
-    auto *symbols = reinterpret_cast<const Elf64_Sym *>(
-            elf.data() + dynsym->sh_offset);
-
-    const char *strings = reinterpret_cast<const char *>(
-            elf.data() + dynstr->sh_offset);
-
-    size_t count = dynsym->sh_size / sizeof(Elf64_Sym);
+    const uint8_t *symbols_bytes = nullptr;
+    const uint8_t *strings_bytes = nullptr;
+    size_t count = 0;
+    size_t string_count = 0;
+    if (!validSectionBounds(elf, *dynsym, sizeof(Elf64_Sym), &symbols_bytes, &count) ||
+        !validSectionBounds(elf, *dynstr, 1, &strings_bytes, &string_count)) {
+        LOGE("findSymbolOffsetDynsym: symbol or string table out of bounds");
+        return 0;
+    }
+    auto *symbols = reinterpret_cast<const Elf64_Sym *>(symbols_bytes);
+    const char *strings = reinterpret_cast<const char *>(strings_bytes);
 
     LOGI("findSymbolOffsetDynsym: scanning %zu symbols", count);
 
     for (size_t i = 0; i < count; ++i) {
+        if (symbols[i].st_name >= string_count) continue;
         const char *name = strings + symbols[i].st_name;
+        if (memchr(name, '\0', string_count - symbols[i].st_name) == nullptr) continue;
 
         if (symbols[i].st_shndx != SHN_UNDEF && ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC &&
             matchesSymbol(name, pattern, match)) {
@@ -327,18 +376,25 @@ static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *pa
 
     LOGI("findSymbolOffset called with pattern: %s", pattern);
 
+    if (elf.size() < sizeof(Elf64_Ehdr)) return 0;
     auto *eh = reinterpret_cast<const Elf64_Ehdr *>(elf.data());
-    auto *shdr = reinterpret_cast<const Elf64_Shdr *>(
-            elf.data() + eh->e_shoff);
-
-    const char *shstr = reinterpret_cast<const char *>(
-            elf.data() + shdr[eh->e_shstrndx].sh_offset);
+    const Elf64_Shdr *shdr = nullptr;
+    const char *shstr = nullptr;
+    if (!validSectionTable(elf, eh, &shdr, &shstr)) {
+        LOGE("findSymbolOffset: invalid ELF section table");
+        return 0;
+    }
+    const Elf64_Shdr &shstr_hdr = shdr[eh->e_shstrndx];
 
     const Elf64_Shdr *symtab = nullptr;
     const Elf64_Shdr *strtab = nullptr;
 
     LOGI("findSymbolOffset: parsing ELF sections");
     for (int i = 0; i < eh->e_shnum; ++i) {
+        if (!validStringName(elf, shstr, shstr_hdr.sh_offset, shstr_hdr.sh_size, shdr[i].sh_name)) {
+            LOGE("findSymbolOffset: section name out of bounds");
+            return 0;
+        }
         const char *secname = shstr + shdr[i].sh_name;
         if (!strcmp(secname, ".symtab"))
             symtab = &shdr[i];
@@ -352,17 +408,23 @@ static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *pa
     }
     LOGI("findSymbolOffset: found symtab and strtab");
 
-    auto *symbols = reinterpret_cast<const Elf64_Sym *>(
-            elf.data() + symtab->sh_offset);
-
-    const char *strings = reinterpret_cast<const char *>(
-            elf.data() + strtab->sh_offset);
-
-    size_t count = symtab->sh_size / sizeof(Elf64_Sym);
+    const uint8_t *symbols_bytes = nullptr;
+    const uint8_t *strings_bytes = nullptr;
+    size_t count = 0;
+    size_t string_count = 0;
+    if (!validSectionBounds(elf, *symtab, sizeof(Elf64_Sym), &symbols_bytes, &count) ||
+        !validSectionBounds(elf, *strtab, 1, &strings_bytes, &string_count)) {
+        LOGE("findSymbolOffset: symbol or string table out of bounds");
+        return 0;
+    }
+    auto *symbols = reinterpret_cast<const Elf64_Sym *>(symbols_bytes);
+    const char *strings = reinterpret_cast<const char *>(strings_bytes);
 
     LOGI("findSymbolOffset: scanning %zu symbols", count);
     for (size_t i = 0; i < count; ++i) {
+        if (symbols[i].st_name >= string_count) continue;
         const char *name = strings + symbols[i].st_name;
+        if (memchr(name, '\0', string_count - symbols[i].st_name) == nullptr) continue;
 
         if (symbols[i].st_shndx != SHN_UNDEF && ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC &&
             matchesSymbol(name, pattern, match)) {
@@ -434,12 +496,18 @@ static bool hookLibrary(const char *libname) {
     read(fd, file.data(), st.st_size);
     close(fd);
 
+    if (file.size() < sizeof(Elf64_Ehdr)) {
+        LOGE("hookLibrary: file too small for ELF header");
+        return false;
+    }
     auto *eh = reinterpret_cast<Elf64_Ehdr *>(file.data());
-    auto *shdr = reinterpret_cast<Elf64_Shdr *>(
-            file.data() + eh->e_shoff);
-
-    const char *shstr = reinterpret_cast<const char *>(
-            file.data() + shdr[eh->e_shstrndx].sh_offset);
+    const Elf64_Shdr *shdr = nullptr;
+    const char *shstr = nullptr;
+    if (!validSectionTable(file, eh, &shdr, &shstr)) {
+        LOGE("hookLibrary: invalid ELF section table");
+        return false;
+    }
+    const Elf64_Shdr &shstr_hdr = shdr[eh->e_shstrndx];
 
     uint64_t chk_offset = 0;
     uint64_t bta_offset = 0;
@@ -448,9 +516,17 @@ static bool hookLibrary(const char *libname) {
     uint64_t add_attribute_offset = 0;
 
     for (int i = 0; i < eh->e_shnum; ++i) {
+        if (!validStringName(file, shstr, shstr_hdr.sh_offset, shstr_hdr.sh_size, shdr[i].sh_name)) {
+            LOGE("hookLibrary: section name out of bounds");
+            return false;
+        }
         if (!strcmp(shstr + shdr[i].sh_name, ".gnu_debugdata")) {
             LOGI("hookLibrary: found .gnu_debugdata section");
 
+            if (shdr[i].sh_offset > file.size() || shdr[i].sh_size > file.size() - shdr[i].sh_offset) {
+                LOGE("hookLibrary: .gnu_debugdata out of bounds");
+                return false;
+            }
             std::vector<uint8_t> compressed(file.begin() + shdr[i].sh_offset,
                                             file.begin() + shdr[i].sh_offset + shdr[i].sh_size);
 

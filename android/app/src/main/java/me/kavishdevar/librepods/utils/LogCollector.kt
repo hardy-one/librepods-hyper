@@ -90,15 +90,15 @@ class LogCollector(private val context: Context) {
                 }
             }
 
-            val command = if (uidFilter.isNotEmpty()) {
-                "su -c logcat --uid=$uidFilter -v threadtime"
+            val logcatArgs = if (uidFilter.isNotEmpty()) {
+                "logcat --uid=$uidFilter -v threadtime"
             } else {
-                "su -c logcat -v threadtime"
+                "logcat -v threadtime"
             }
 
             val logs = StringBuilder()
             try {
-                logProcess = Runtime.getRuntime().exec(command)
+                logProcess = Runtime.getRuntime().exec(arrayOf("su", "-c", logcatArgs))
                 val reader = BufferedReader(InputStreamReader(logProcess!!.inputStream))
                 var line: String? = null
                 var connectionDetected = false
@@ -183,10 +183,10 @@ class LogCollector(private val context: Context) {
                 LogMarkerType.START -> "<LogCollector:Start> [$timestamp] Beginning connection test"
                 LogMarkerType.SUCCESS -> "<LogCollector:Complete:Success> [$timestamp] Connection test completed successfully"
                 LogMarkerType.FAILURE -> "<LogCollector:Complete:Failed> [$timestamp] Connection test failed"
-                LogMarkerType.CUSTOM -> "<LogCollector:Custom:$details> [$timestamp]"
+                else -> "<LogCollector:Custom:[$timestamp]>"
             }
 
-            val command = "log -t AirPodsService \"$marker\""
+            val command = "log -t AirPodsService '$marker'"
             executeRootCommand(command)
         }
     }
@@ -201,7 +201,7 @@ class LogCollector(private val context: Context) {
     private suspend fun executeRootCommand(command: String): String {
         return withContext(Dispatchers.IO) {
             try {
-                val process = Runtime.getRuntime().exec("su -c $command")
+                val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
                 val reader = BufferedReader(InputStreamReader(process.inputStream))
                 val output = StringBuilder()
                 var line: String?
