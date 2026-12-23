@@ -785,7 +785,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(externalBroadcastReceiver, externalBroadcastFilter, RECEIVER_EXPORTED)
+            registerReceiver(externalBroadcastReceiver, externalBroadcastFilter, RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(
                 externalBroadcastReceiver, externalBroadcastFilter
@@ -858,7 +858,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             batteryChangedIntentFilter.addAction(AirPodsNotifications.DISCONNECT_RECEIVERS)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(
-                    BatteryChangedIntentReceiver, batteryChangedIntentFilter, RECEIVER_EXPORTED
+                    BatteryChangedIntentReceiver, batteryChangedIntentFilter, RECEIVER_NOT_EXPORTED
                 )
             } else {
                 @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(
@@ -886,7 +886,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == AirPodsNotifications.AIRPODS_CONNECTION_DETECTED) {
                     device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra("device", BluetoothDevice::class.java)!!
+                        intent.getParcelableExtra("device", BluetoothDevice::class.java) ?: return
                     } else {
                         intent.getParcelableExtra("device") as BluetoothDevice?
                     }
@@ -919,14 +919,11 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         val showIslandReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == "me.kavishdevar.librepods.cross_device_island") {
-                    showIsland(
-                        this@AirPodsService,
-                        batteryNotification.getBattery()
-                            .find { it.component == BatteryComponent.LEFT }?.level!!.coerceAtMost(
-                                batteryNotification.getBattery()
-                                    .find { it.component == BatteryComponent.RIGHT }?.level!!
-                            )
-                    )
+                    val batteries = batteryNotification.getBattery()
+                    val leftLevel = batteries.find { it.component == BatteryComponent.LEFT }?.level
+                    val rightLevel = batteries.find { it.component == BatteryComponent.RIGHT }?.level
+                    if (leftLevel == null || rightLevel == null) return
+                    showIsland(this@AirPodsService, leftLevel.coerceAtMost(rightLevel))
                 } else if (intent?.action == AirPodsNotifications.DISCONNECT_RECEIVERS) {
                     try {
                         context?.unregisterReceiver(this)
@@ -943,7 +940,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(showIslandReceiver, showIslandIntentFilter, RECEIVER_EXPORTED)
+            registerReceiver(showIslandReceiver, showIslandIntentFilter, RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(
                 showIslandReceiver, showIslandIntentFilter
@@ -956,7 +953,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(connectionReceiver, deviceIntentFilter, RECEIVER_EXPORTED)
+            registerReceiver(connectionReceiver, deviceIntentFilter, RECEIVER_NOT_EXPORTED)
             registerReceiver(bluetoothReceiver, serviceIntentFilter, RECEIVER_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(
@@ -2008,10 +2005,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     var widgetMobileBatteryEnabled = false
 
     object BatteryChangedIntentReceiver : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent) {
-            if (intent.action == Intent.ACTION_BATTERY_CHANGED) {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_BATTERY_CHANGED) {
                 ServiceManager.getService()?.updateBattery()
-            } else if (intent.action == AirPodsNotifications.DISCONNECT_RECEIVERS) {
+            } else if (intent?.action == AirPodsNotifications.DISCONNECT_RECEIVERS) {
                 try {
                     context?.unregisterReceiver(this)
                 } catch (e: Exception) {
@@ -2925,7 +2922,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         tipiHandoffRecovery.cancel()
                     }
                     if (isKnownAirPodsDevice(bluetoothDevice) || bluetoothDevice.uuids?.contains(uuid) == true) {
-                        val intent = Intent(AirPodsNotifications.AIRPODS_CONNECTION_DETECTED)
+                        val intent = Intent(AirPodsNotifications.AIRPODS_CONNECTION_DETECTED).setPackage(packageName)
                         intent.putExtra("name", name)
                         intent.putExtra("device", bluetoothDevice)
                         context?.sendBroadcast(intent)
@@ -3361,9 +3358,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         val disconnectedAddress = socket.remoteDevice.address
         BluetoothConnectionManager.aacpSocket = null
         clearBridgeReports()
-        routingScope.launch { heartRateMonitor.stop(socket) }
+        heartRateMonitor.stop(socket)
         publishMiLinkState(disconnectedAddress = disconnectedAddress)
         sendXiaomiStateBroadcast(connected = false, disconnectedAddress = disconnectedAddress)
+        if (::attManager.isInitialized) attManager.disconnected()
         val att = BluetoothConnectionManager.attSocket
         BluetoothConnectionManager.attSocket = null
         runCatching { att?.close() }
@@ -3528,35 +3526,50 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             applyDeviceSwitch(device)
             socket.let {
                 aacpManager.sendPacket(aacpManager.createHandshakePacket())
-                aacpManager.sendSetFeatureFlagsPacket()
-                aacpManager.sendNotificationRequest()
+                aacpManager.sendPacket(aacpManager.createSetFeatureFlagsPacket(), expectedSocket = socket)
+                aacpManager.sendPacket(aacpManager.createRequestNotificationPacket(), expectedSocket = socket)
                 Log.d(TAG, "Requesting proximity keys")
-                aacpManager.sendRequestProximityKeys((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
+                aacpManager.sendPacket(
+                    aacpManager.createDataPacket(
+                        aacpManager.createRequestProximityKeysPacket((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
+                    ),
+                    expectedSocket = socket
+                )
                 routingScope.launch(Dispatchers.IO) {
                     delay(200)
                     if (!isCurrentAacpSocket(socket)) return@launch
-                    aacpManager.sendPacket(aacpManager.createHandshakePacket())
+                    aacpManager.sendPacket(aacpManager.createHandshakePacket(), expectedSocket = socket)
                     delay(200)
                     if (!isCurrentAacpSocket(socket)) return@launch
-                    aacpManager.sendSetFeatureFlagsPacket()
+                    aacpManager.sendPacket(aacpManager.createSetFeatureFlagsPacket(), expectedSocket = socket)
                     delay(200)
                     if (!isCurrentAacpSocket(socket)) return@launch
-                    aacpManager.sendNotificationRequest()
+                    aacpManager.sendPacket(aacpManager.createRequestNotificationPacket(), expectedSocket = socket)
                     delay(200)
                     if (!isCurrentAacpSocket(socket)) return@launch
-                    aacpManager.sendSomePacketIDontKnowWhatItIs()
+                    aacpManager.sendSomePacketIDontKnowWhatItIs(socket)
                     delay(200)
                     if (!isCurrentAacpSocket(socket)) return@launch
-                    aacpManager.sendRequestProximityKeys((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
+                    aacpManager.sendPacket(
+                        aacpManager.createDataPacket(
+                            aacpManager.createRequestProximityKeysPacket((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
+                        ),
+                        expectedSocket = socket
+                    )
                     // A successful socket write before the compatibility retries does not mean AirPods accepted it.
                     initializeSmartRoutingSession(socket)
                     if (!handleIncomingCallOnceConnected) startHeadTracking() else handleIncomingCall()
                     Handler(Looper.getMainLooper()).postDelayed({
                         if (!isCurrentAacpSocket(socket)) return@postDelayed
-                        aacpManager.sendPacket(aacpManager.createHandshakePacket())
-                        aacpManager.sendSetFeatureFlagsPacket()
-                        aacpManager.sendNotificationRequest()
-                        aacpManager.sendRequestProximityKeys(AACPManager.Companion.ProximityKeyType.IRK.value)
+                            aacpManager.sendPacket(aacpManager.createHandshakePacket(), expectedSocket = socket)
+                            aacpManager.sendPacket(aacpManager.createSetFeatureFlagsPacket(), expectedSocket = socket)
+                            aacpManager.sendPacket(aacpManager.createRequestNotificationPacket(), expectedSocket = socket)
+                            aacpManager.sendPacket(
+                                aacpManager.createDataPacket(
+                                    aacpManager.createRequestProximityKeysPacket(AACPManager.Companion.ProximityKeyType.IRK.value)
+                                ),
+                                expectedSocket = socket
+                            )
                         if (!handleIncomingCallOnceConnected) stopHeadTracking()
                     }, 5000)
 

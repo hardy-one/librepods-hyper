@@ -26,6 +26,8 @@ import me.kavishdevar.librepods.data.Capability
 import me.kavishdevar.librepods.data.CustomEq
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
@@ -34,6 +36,16 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  * constructing and parsing packets for communication with AirPods.
  */
 class AACPManager {
+    internal interface SocketTransport {
+        val isConnected: Boolean
+        val outputStream: java.io.OutputStream?
+    }
+
+    internal class BluetoothSocketTransport(private val socket: BluetoothSocket) : SocketTransport {
+        override val isConnected: Boolean get() = socket.isConnected
+        override val outputStream: java.io.OutputStream? get() = socket.outputStream
+    }
+
     private val TAG = "AACPManager[${System.identityHashCode(this)}]"
     companion object {
         @Suppress("unused")
@@ -188,10 +200,10 @@ class AACPManager {
         )
     }
 
-    var controlCommandStatusList: MutableList<ControlCommandStatus> =
-        mutableListOf<ControlCommandStatus>()
+    val controlCommandStatusList: MutableList<ControlCommandStatus> = CopyOnWriteArrayList()
+    private val statusLock = Any()
     var controlCommandListeners: MutableMap<ControlCommandIdentifiers, MutableList<ControlCommandListener>> =
-        mutableMapOf()
+        ConcurrentHashMap()
 
     var owns: Boolean = false
         private set
@@ -224,7 +236,13 @@ class AACPManager {
     var customEqCallback: ((CustomEq) -> Unit)? = null
 
     fun getControlCommandStatus(identifier: ControlCommandIdentifiers): ControlCommandStatus? {
-        return controlCommandStatusList.find { it.identifier == identifier }
+        return synchronized(statusLock) {
+            controlCommandStatusList.find { it.identifier == identifier }
+        }
+    }
+
+    fun getControlCommandStatusSnapshot(): List<ControlCommandStatus> {
+        return synchronized(statusLock) { controlCommandStatusList.toList() }
     }
 
     private fun setControlCommandStatusValue(
@@ -232,14 +250,17 @@ class AACPManager {
         value: ByteArray,
         confirmedByAirPods: Boolean = false
     ) {
-        // Sending an ownership request is not confirmation that the audio route moved.
-        if (identifier == ControlCommandIdentifiers.OWNS_CONNECTION && !confirmedByAirPods) return
-        controlCommandStatusList.removeAll { it.identifier == identifier }
-        controlCommandStatusList.add(ControlCommandStatus(identifier, value.copyOf()))
-        if (identifier == ControlCommandIdentifiers.OWNS_CONNECTION) {
-            owns = value.firstOrNull() == 0x01.toByte()
+        val listeners = synchronized(statusLock) {
+            // Sending an ownership request is not confirmation that the audio route moved.
+            if (identifier == ControlCommandIdentifiers.OWNS_CONNECTION && !confirmedByAirPods) return
+            controlCommandStatusList.removeAll { it.identifier == identifier }
+            controlCommandStatusList.add(ControlCommandStatus(identifier, value.copyOf()))
+            if (identifier == ControlCommandIdentifiers.OWNS_CONNECTION) {
+                owns = value.firstOrNull() == 0x01.toByte()
+            }
+            controlCommandListeners[identifier]?.toList().orEmpty()
         }
-        controlCommandListeners[identifier]?.toList()?.forEach { listener ->
+        listeners.forEach { listener ->
             listener.onControlCommandReceived(ControlCommand(identifier.value, value))
         }
     }
@@ -290,7 +311,7 @@ class AACPManager {
     fun registerControlCommandListener(
         identifier: ControlCommandIdentifiers, callback: ControlCommandListener
     ) {
-        controlCommandListeners.getOrPut(identifier) { mutableListOf() }.add(callback)
+        controlCommandListeners.computeIfAbsent(identifier) { CopyOnWriteArrayList() }.add(callback)
     }
 
     fun unregisterControlCommandListener(
@@ -298,6 +319,9 @@ class AACPManager {
     ) {
         controlCommandListeners[identifier]?.remove(callback)
     }
+
+    fun getControlCommandStatusListSnapshot(): List<ControlCommandStatus> =
+        synchronized(statusLock) { controlCommandStatusList.toList() }
 
     private var callback: PacketCallback? = null
 
@@ -322,45 +346,60 @@ class AACPManager {
         return payload
     }
 
-    fun sendDataPacket(data: ByteArray, expectedSocket: BluetoothSocket? = null): Boolean {
-        return sendPacket(createDataPacket(data), expectedSocket = expectedSocket)
+    fun sendDataPacket(
+        data: ByteArray,
+        expectedSocket: BluetoothSocket? = null,
+        commandIdentifier: Byte? = null,
+        commandValue: ByteArray? = null
+    ): Boolean {
+        return sendPacket(
+            createDataPacket(data),
+            expectedSocket = expectedSocket,
+            commandIdentifier = commandIdentifier,
+            commandValue = commandValue
+        )
     }
 
     fun sendControlCommand(identifier: Byte, value: ByteArray): Boolean {
         val controlPacket = createControlCommandPacket(identifier, value)
-        setControlCommandStatusValue(
-            ControlCommandIdentifiers.fromByte(identifier) ?: return false, value
-        )
-        return sendDataPacket(controlPacket)
+        return sendControlPacket(controlPacket, identifier, value)
     }
 
     @OptIn(ExperimentalStdlibApi::class)
     fun sendControlCommand(identifier: Byte, value: Byte): Boolean {
         val controlPacket = createControlCommandPacket(identifier, byteArrayOf(value))
-        setControlCommandStatusValue(
-            ControlCommandIdentifiers.fromByte(identifier) ?: return false, byteArrayOf(value)
-        )
-        return sendDataPacket(controlPacket)
+        return sendControlPacket(controlPacket, identifier, byteArrayOf(value))
     }
 
     fun sendControlCommand(identifier: Byte, value: Boolean): Boolean {
+        val commandValue = if (value) byteArrayOf(0x01) else byteArrayOf(0x02)
         val controlPacket = createControlCommandPacket(
-            identifier, if (value) byteArrayOf(0x01) else byteArrayOf(0x02)
+            identifier, commandValue
         )
-        setControlCommandStatusValue(
-            ControlCommandIdentifiers.fromByte(identifier) ?: return false,
-            if (value) byteArrayOf(0x01) else byteArrayOf(0x02)
-        )
-        return sendDataPacket(controlPacket)
+        return sendControlPacket(controlPacket, identifier, commandValue)
     }
 
     fun sendControlCommand(identifier: Byte, value: Int, expectedSocket: BluetoothSocket? = null): Boolean {
+        val commandValue = byteArrayOf(value.toByte())
         val controlPacket = createControlCommandPacket(identifier, byteArrayOf(value.toByte()))
-        setControlCommandStatusValue(
-            ControlCommandIdentifiers.fromByte(identifier) ?: return false,
-            byteArrayOf(value.toByte())
+        return sendControlPacket(controlPacket, identifier, commandValue, expectedSocket)
+    }
+
+    @Synchronized
+    private fun sendControlPacket(
+        controlPacket: ByteArray,
+        identifier: Byte,
+        value: ByteArray,
+        expectedSocket: BluetoothSocket? = null
+    ): Boolean {
+        if (expectedSocket != null && expectedSocket !== BluetoothConnectionManager.aacpSocket) return false
+        val activeSocket = BluetoothConnectionManager.aacpSocket ?: return false
+        return sendPacketToTransport(
+            createDataPacket(controlPacket),
+            BluetoothSocketTransport(activeSocket),
+            commandIdentifier = identifier,
+            commandValue = value
         )
-        return sendDataPacket(controlPacket, expectedSocket = expectedSocket)
     }
 
     fun parseProximityKeysResponse(data: ByteArray): Map<ProximityKeyType, ByteArray> {
@@ -419,7 +458,13 @@ class AACPManager {
     fun receivePacket(packet: ByteArray): Boolean {
         val routed = heartRateProtocol.route(packet)
         routed.samples.forEach { callback?.onHeartRateReceived(it) }
-        routed.passthroughPackets.forEach(::receiveStandardPacket)
+        routed.passthroughPackets.forEach { passthroughPacket ->
+            try {
+                receiveStandardPacket(passthroughPacket)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to handle passthrough packet: ${e.message}")
+            }
+        }
         return routed.suppressRawLogging
     }
 
@@ -466,7 +511,7 @@ class AACPManager {
                     }")
 
                 val controlCommandListText = try {
-                    controlCommandStatusList.joinToString(", ") { it ->
+                    getControlCommandStatusListSnapshot().joinToString(", ") { it ->
                         "${it.identifier.name} (${it.identifier.value.toHexString()}) - ${
                             it.value.joinToString(
                                 " "
@@ -491,10 +536,18 @@ class AACPManager {
             }
 
             Opcodes.EAR_DETECTION -> {
+                if (packet.size < 8) {
+                    Log.w(TAG, "Received EAR_DETECTION packet too short: ${packet.size}")
+                    return
+                }
                 callback?.onEarDetectionReceived(packet)
             }
 
             Opcodes.CONVERSATION_AWARENESS -> {
+                if (packet.size < 10) {
+                    Log.w(TAG, "Received CONVERSATION_AWARENESS packet too short: ${packet.size}")
+                    return
+                }
                 callback?.onConversationAwarenessReceived(packet)
             }
 
@@ -516,6 +569,10 @@ class AACPManager {
             }
 
             Opcodes.STEM_PRESS -> {
+                if (packet.size < 8) {
+                    Log.w(TAG, "Received STEM_PRESS packet too short: ${packet.size}")
+                    return
+                }
                 callback?.onStemPressReceived(packet)
             }
 
@@ -1099,39 +1156,67 @@ class AACPManager {
 
     @OptIn(ExperimentalStdlibApi::class)
     @Synchronized
-    fun sendPacket(packet: ByteArray, expectedSocket: BluetoothSocket? = null): Boolean {
-        if (expectedSocket != null && expectedSocket !== BluetoothConnectionManager.aacpSocket) return false
+    fun sendPacket(
+        packet: ByteArray,
+        expectedSocket: BluetoothSocket? = null,
+        commandIdentifier: Byte? = null,
+        commandValue: ByteArray? = null
+    ): Boolean {
+        return sendPacketToTransport(
+            packet,
+            expectedSocket?.let(::BluetoothSocketTransport),
+            commandIdentifier,
+            commandValue
+        )
+    }
+
+    internal fun sendPacketToTransport(
+        packet: ByteArray,
+        transport: SocketTransport?,
+        commandIdentifier: Byte? = null,
+        commandValue: ByteArray? = null
+    ): Boolean {
         try {
             Log.d(TAG, "Sending packet: ${AacpPacketLog.format(packet)}")
 
-            if (packet[4] == Opcodes.CONTROL_COMMAND) {
-                val controlCommand = try {
+            val parsedControlCommand = if (packet.size > 4 && packet[4] == Opcodes.CONTROL_COMMAND) {
+                try {
                     ControlCommand.fromByteArray(packet)
                 } catch (e: Exception) {
                     Log.w(TAG, "Invalid control command: ${e.message}")
                     callback?.onUnknownPacketReceived(packet)
                     return false
                 }
-                Log.d(
-                    TAG, "Control command: ${controlCommand.identifier.toHexString()} - ${
-                    controlCommand.value.joinToString(" ") { "%02X".format(it) }
-                }")
-                setControlCommandStatusValue(
-                    ControlCommandIdentifiers.fromByte(controlCommand.identifier) ?: return false,
-                    controlCommand.value
-                )
-            }
+            } else null
 
-            val socket = expectedSocket ?: BluetoothConnectionManager.aacpSocket ?: return false
-
-            if (socket.isConnected) {
-                socket.outputStream?.write(packet)
-                socket.outputStream?.flush()
-                return true
-            } else {
+            if (transport == null || !transport.isConnected) {
                 Log.d(TAG, "Can't send packet: Socket not initialized or connected")
                 return false
             }
+            val output = transport.outputStream ?: run {
+                Log.d(TAG, "Can't send packet: Socket output stream unavailable")
+                return false
+            }
+            output.write(packet)
+            output.flush()
+
+            val commandForStatus = if (commandIdentifier != null && commandValue != null) {
+                ControlCommandIdentifiers.fromByte(commandIdentifier)?.let { it to commandValue }
+            } else if (parsedControlCommand != null) {
+                ControlCommandIdentifiers.fromByte(parsedControlCommand.identifier)
+                    ?.let { it to parsedControlCommand.value }
+            } else null
+            if (commandForStatus != null) {
+                setControlCommandStatusValue(commandForStatus.first, commandForStatus.second)
+            }
+            if (parsedControlCommand != null) {
+                Log.d(
+                    TAG, "Control command: ${parsedControlCommand.identifier.toHexString()} - ${
+                        parsedControlCommand.value.joinToString(" ") { "%02X".format(it) }
+                    }"
+                )
+            }
+            return true
         } catch (e: Exception) {
             Log.e(TAG, "Error sending packet: ${e.message}")
             return false
@@ -1213,7 +1298,7 @@ class AACPManager {
         return devices
     }
 
-    fun sendSomePacketIDontKnowWhatItIs() {
+    fun sendSomePacketIDontKnowWhatItIs(expectedSocket: BluetoothSocket? = null) {
         // 2900 00ff ffff ffff ffff -- enables setting EQ
         sendDataPacket(
             byteArrayOf(
@@ -1222,15 +1307,15 @@ class AACPManager {
                 0xFF.toByte(), 0xFF.toByte(),
                 0xFF.toByte(), 0xFF.toByte(),
                 0xFF.toByte(), 0xFF.toByte(),
-            )
+            ),
+            expectedSocket = expectedSocket
         )
     }
 
     @Synchronized
     fun disconnected() {
         Log.d(TAG, "Disconnected, clearing state")
-        controlCommandStatusList.clear()
-        controlCommandListeners.clear()
+        synchronized(statusLock) { controlCommandStatusList.clear() }
         owns = false
         oldConnectedDevices = listOf()
         connectedDevices = listOf()
@@ -1257,7 +1342,7 @@ class AACPManager {
             strings.add(str)
         }
 
-        strings.removeAt(0) // I'm too lazy to adjust, just removing the first empty string
+        if (strings.isNotEmpty()) strings.removeAt(0)
 
         return AirPodsInformation(
             name = strings.getOrNull(0) ?: "",

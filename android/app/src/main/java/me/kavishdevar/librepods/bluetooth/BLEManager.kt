@@ -33,6 +33,7 @@ import android.util.Log
 import me.kavishdevar.librepods.utils.BluetoothCryptography
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.collections.iterator
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -77,14 +78,14 @@ class BLEManager(private val context: Context) {
     private var mBluetoothLeScanner: BluetoothLeScanner? = null
     private var mScanCallback: ScanCallback? = null
     private var airPodsStatusListener: AirPodsStatusListener? = null
-    private val deviceStatusMap = mutableMapOf<String, AirPodsStatus>()
+    private val deviceStatusMap = ConcurrentHashMap<String, AirPodsStatus>()
     private val verifiedAddresses = mutableSetOf<String>()
     private val sharedPreferences: SharedPreferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private var currentGlobalLidState: Boolean? = null
     private var lastBroadcastTime: Long = 0
     private val processedAddresses = mutableSetOf<String>()
 
-    private val lastValidCaseBatteryMap = mutableMapOf<String, Int>()
+    private val lastValidCaseBatteryMap = ConcurrentHashMap<String, Int>()
     private val modelNames = mapOf(
         0x0E20 to "AirPods Pro",
         0x1420 to "AirPods Pro 2",
@@ -189,6 +190,7 @@ class BLEManager(private val context: Context) {
             mBluetoothLeScanner?.startScan(listOf(scanFilter), scanSettings, mScanCallback)
             Log.d(TAG, "BLE scanner started successfully")
 
+            cleanupHandler.removeCallbacks(cleanupRunnable)
             cleanupHandler.postDelayed(cleanupRunnable, CLEANUP_INTERVAL_MS)
         } catch (t: Throwable) {
             Log.e(TAG, "Error starting BLE scanner", t)
@@ -340,8 +342,8 @@ class BLEManager(private val context: Context) {
         val status = data[5].toInt() and 0xFF
 //        val flagsCase = data[7].toInt() and 0xFF
         val lid = data[8].toInt() and 0xFF
-        val color = colorNames[data[9].toInt()] ?: "Unknown"
-        val conn = connStates[data[10].toInt()] ?: "Unknown (${data[10].toInt()})"
+        val color = colorNames[data[9].toInt() and 0xFF] ?: "Unknown"
+        val conn = connStates[data[10].toInt() and 0xFF] ?: "Unknown (${data[10].toInt() and 0xFF})"
 
         val primaryLeft = ((status shr 5) and 0x01) == 1
         val thisInCase = ((status shr 6) and 0x01) == 1
@@ -439,8 +441,8 @@ class BLEManager(private val context: Context) {
         val podsBattery = data[6].toInt() and 0xFF
         val flagsCase = data[7].toInt() and 0xFF
         val lid = data[8].toInt() and 0xFF
-        val color = colorNames[data[9].toInt()] ?: "Unknown"
-        val conn = connStates[data[10].toInt()] ?: "Unknown (${data[10].toInt()})"
+        val color = colorNames[data[9].toInt() and 0xFF] ?: "Unknown"
+        val conn = connStates[data[10].toInt() and 0xFF] ?: "Unknown (${data[10].toInt() and 0xFF})"
 
         val primaryLeft = ((status shr 5) and 0x01) == 1
         val thisInCase = ((status shr 6) and 0x01) == 1

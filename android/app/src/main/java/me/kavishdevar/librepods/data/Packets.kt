@@ -91,9 +91,13 @@ class AirPodsNotifications {
         private val notificationBit = 6.toByte()
         private val notificationPrefix = Enums.PREFIX.value + notificationBit
 
-        var status: List<Byte> = listOf(0x01, 0x01)
+        var status: List<Byte> = listOf(0x00, 0x00)
 
         fun setStatus(data: ByteArray) {
+            if (data.size < 8) {
+                Log.w("EarDetection", "Invalid ear detection data size: ${data.size}")
+                return
+            }
             status = listOf(data[6], data[7])
         }
 
@@ -105,6 +109,9 @@ class AirPodsNotifications {
             val dataHex = data.joinToString("") { "%02x".format(it) }
             return dataHex.startsWith(prefixHex)
         }
+
+        fun isEarDetectionNotification(data: ByteArray): Boolean =
+            data.size >= 8 && notificationPrefix.indices.all { data[it] == notificationPrefix[it] }
     }
 
     class ANC {
@@ -240,8 +247,15 @@ class AirPodsNotifications {
         }
 
         fun setData(data: ByteArray) {
+            if (data.size < 10) {
+                Log.w("ConversationAwarenessNotification", "Invalid CA data size: ${data.size}")
+                return
+            }
             status = data[9]
         }
+
+        fun isConversationAwarenessNotification(data: ByteArray): Boolean =
+            data.size >= 10 && NOTIFICATION_PREFIX.indices.all { data[it] == NOTIFICATION_PREFIX[it] }
     }
 }
 
