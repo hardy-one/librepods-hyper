@@ -124,6 +124,7 @@ import me.kavishdevar.librepods.utils.GestureDetector
 import me.kavishdevar.librepods.utils.HeadTracking
 import me.kavishdevar.librepods.utils.MediaController
 import me.kavishdevar.librepods.utils.PerDeviceNameCache
+import me.kavishdevar.librepods.utils.RenameSendTracker
 import me.kavishdevar.librepods.utils.SystemApisUtils
 import me.kavishdevar.librepods.utils.SystemApisUtils.DEVICE_TYPE_UNTETHERED_HEADSET
 import me.kavishdevar.librepods.utils.SystemApisUtils.METADATA_COMPANION_APP
@@ -150,6 +151,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.time.Duration.Companion.milliseconds
 
 private const val TAG = "AirPodsService"
+const val ACTION_SET_ANC_MODE_FROM_WIDGET = "me.kavishdevar.librepods.SET_ANC_MODE_FROM_WIDGET"
 
 object ServiceManager {
     private var service: AirPodsService? = null
@@ -192,6 +194,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     @Volatile private var sessionReportedBattery = false
     @Volatile private var sessionReportedAnc: Int? = null
     @Volatile private var sessionReportedWearRaw: String? = null
+    private val renameSendTracker = RenameSendTracker()
+    private lateinit var showIslandReceiver: BroadcastReceiver
+    @Volatile private var pendingWidgetAncMode: Int? = null
+    @Volatile private var widgetAncModeSent: Boolean = false
 
     private fun clearBridgeReports() {
         sessionReportedBattery = false
@@ -891,7 +897,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 }
             }
         }
-        val showIslandReceiver = object : BroadcastReceiver() {
+        showIslandReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == "me.kavishdevar.librepods.cross_device_island") {
                     val batteries = batteryNotification.getBattery()
@@ -899,19 +905,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     val rightLevel = batteries.find { it.component == BatteryComponent.RIGHT }?.level
                     if (leftLevel == null || rightLevel == null) return
                     showIsland(this@AirPodsService, leftLevel.coerceAtMost(rightLevel))
-                } else if (intent?.action == AirPodsNotifications.DISCONNECT_RECEIVERS) {
-                    try {
-                        context?.unregisterReceiver(this)
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
                 }
             }
         }
 
         val showIslandIntentFilter = IntentFilter().apply {
             addAction("me.kavishdevar.librepods.cross_device_island")
-            addAction(AirPodsNotifications.DISCONNECT_RECEIVERS)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1988,13 +1987,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_BATTERY_CHANGED) {
                 ServiceManager.getService()?.updateBattery()
-            } else if (intent?.action == AirPodsNotifications.DISCONNECT_RECEIVERS) {
-                ServiceManager.getService()?.onBatteryChangedReceiverDisconnected()
-                try {
-                    context?.unregisterReceiver(this)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
             }
         }
     }
@@ -2006,7 +1998,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         synchronized(this) {
             if (batteryChangedReceiverRegistered) return
             val batteryChangedIntentFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-            batteryChangedIntentFilter.addAction(AirPodsNotifications.DISCONNECT_RECEIVERS)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(
                     BatteryChangedIntentReceiver, batteryChangedIntentFilter, RECEIVER_NOT_EXPORTED
@@ -2031,10 +2022,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 batteryChangedReceiverRegistered = false
             }
         }
-    }
-
-    internal fun onBatteryChangedReceiverDisconnected() {
-        batteryChangedReceiverRegistered = false
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -2172,7 +2159,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE.value,
                         byteArrayOf(mode.toByte()),
                     )
-                    aacpManager.sendPacket(aacpManager.createDataPacket(command), socket)
+                    aacpManager.sendDataPacket(
+                        command,
+                        expectedSocket = socket,
+                        commandIdentifier = AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE.value,
+                        commandValue = byteArrayOf(mode.toByte()),
+                    )
                 }
             }
         }
@@ -3049,8 +3041,33 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             otherDeviceTookOver = false
             takeOver("music", manualTakeOverAfterReversed = true)
         }
+        if (intent?.action == ACTION_SET_ANC_MODE_FROM_WIDGET) {
+            val mode = intent.getIntExtra("ANC_MODE", -1)
+            if (mode in 1..4) {
+                pendingWidgetAncMode = mode
+                widgetAncModeSent = false
+                flushPendingWidgetAncMode()
+            }
+        }
 
         return START_STICKY
+    }
+
+    @Synchronized
+    private fun flushPendingWidgetAncMode() {
+        if (destroyed || widgetAncModeSent) return
+        val mode = pendingWidgetAncMode ?: return
+        val socket = BluetoothConnectionManager.aacpSocket
+        if (socket == null || !isCurrentAacpSocket(socket)) return
+        if (aacpManager.sendControlCommand(
+                AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE.value,
+                mode,
+                expectedSocket = socket
+            )
+        ) {
+            widgetAncModeSent = true
+            pendingWidgetAncMode = null
+        }
     }
 
     private fun normalizeOtherDeviceMac(mac: String?): String? {
@@ -3506,6 +3523,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         sendBroadcast(Intent(AirPodsNotifications.AIRPODS_L2CAP_CONNECTED).apply {
                             setPackage(packageName)
                         })
+                        flushPendingWidgetAncMode()
                     } catch (e: Exception) {
 //                        sharedPreferences.edit { putBoolean("connection_successful", false) }
                         Log.d(
@@ -3928,8 +3946,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun setName(name: String) {
-        if (config.deviceName != name) {
-            aacpManager.sendRename(name)
+        val mac = deviceNameCache.currentMac ?: macAddress.ifBlank { null }
+        if (renameSendTracker.shouldSend(mac, name) && aacpManager.sendRename(name)) {
+            renameSendTracker.markSent(mac, name)
             config.deviceName = name
             device?.alias = name
             deviceNameCache.onRenamed(name)
@@ -3937,6 +3956,8 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 putString("name", name)
                 putString(PREF_DEVICE_NAMES_BY_MAC, deviceNameCache.toJson())
             }
+        } else {
+            config.deviceName = name
         }
 
         updateNotificationContent(true, name, batteryNotification.getBattery())
@@ -3966,6 +3987,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         Log.d(TAG, "Service stopped is being destroyed for some reason!")
 
         unregisterBatteryChangedReceiver()
+        runCatching { unregisterReceiver(showIslandReceiver) }
         sharedPreferences.unregisterOnSharedPreferenceChangeListener(this)
         if (miLinkReceiverRegistered) {
             miLinkReceiverRegistered = false
