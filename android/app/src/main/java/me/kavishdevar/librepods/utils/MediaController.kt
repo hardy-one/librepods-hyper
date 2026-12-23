@@ -107,8 +107,8 @@ object MediaController {
         if (!pausedWhileTakingOver) service.takeOver("music", localPlaybackIntent = true)
     }
 
-    private var relativeVolume: Boolean = false
-    private var conversationAwarenessVolume: Int = 2
+    private var relativeVolume: Boolean = true
+    private var conversationAwarenessVolume: Int = 43
     private var conversationAwarenessPauseMusic: Boolean = false
 
     var recentlyLostOwnership: Boolean = false
@@ -123,17 +123,17 @@ object MediaController {
         this.audioManager = audioManager
         this.sharedPreferences = sharedPreferences
         Log.d("MediaController", "Initializing MediaController")
-        relativeVolume = sharedPreferences.getBoolean("relative_conversation_awareness_volume", false)
-        conversationAwarenessVolume = sharedPreferences.getInt("conversation_awareness_volume", (audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) / 0.4).toInt())
+        relativeVolume = sharedPreferences.getBoolean("relative_conversation_awareness_volume", true)
+        conversationAwarenessVolume = sharedPreferences.getInt("conversation_awareness_volume", 43)
         conversationAwarenessPauseMusic = sharedPreferences.getBoolean("conversation_awareness_pause_music", false)
 
         preferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when (key) {
                 "relative_conversation_awareness_volume" -> {
-                    relativeVolume = sharedPreferences.getBoolean("relative_conversation_awareness_volume", false)
+                    relativeVolume = sharedPreferences.getBoolean("relative_conversation_awareness_volume", true)
                 }
                 "conversation_awareness_volume" -> {
-                    conversationAwarenessVolume = sharedPreferences.getInt("conversation_awareness_volume", (audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) * 0.4).toInt())
+                    conversationAwarenessVolume = sharedPreferences.getInt("conversation_awareness_volume", 43)
                 }
                 "conversation_awareness_pause_music" -> {
                     conversationAwarenessPauseMusic = sharedPreferences.getBoolean("conversation_awareness_pause_music", false)

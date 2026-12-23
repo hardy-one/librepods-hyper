@@ -110,4 +110,24 @@ class ConversationAwarenessVolumeGuardTest {
         guard.onStatus(1.toByte(), 4, 2_000L)
         assertEquals(4, guard.targetForDuck(4, maxVolume = 15, volumePercent = 40, relative = false))
     }
+
+    @Test
+    fun defaultConversationAwarenessVolume43AppliesToRelativeAndAbsoluteDucking() {
+        guard.onStatus(1.toByte(), 15, 0L)
+        assertEquals(6, guard.targetForDuck(15, maxVolume = 25, volumePercent = 43, relative = true))
+        assertEquals(10, guard.targetForDuck(15, maxVolume = 25, volumePercent = 43, relative = false))
+        assertEquals(15, guard.targetForDuck(15, maxVolume = 25, volumePercent = 100, relative = true))
+        assertEquals(0, guard.targetForDuck(15, maxVolume = 25, volumePercent = 0, relative = true))
+        guard.release(15)
+        guard.onStatus(1.toByte(), 30, 1_000L)
+        assertEquals(25, guard.targetForDuck(30, maxVolume = 25, volumePercent = 100, relative = true))
+    }
+
+    @Test
+    fun targetForDuckIsNullWhenIdleAndClampsOutOfRangePercent() {
+        assertNull(guard.targetForDuck(15, maxVolume = 25, volumePercent = 43, relative = true))
+        guard.onStatus(1.toByte(), 30, 0L)
+        assertEquals(25, guard.targetForDuck(30, maxVolume = 25, volumePercent = 150, relative = true))
+        assertEquals(0, guard.targetForDuck(30, maxVolume = 25, volumePercent = -10, relative = false))
+    }
 }

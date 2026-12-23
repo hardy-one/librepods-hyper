@@ -152,7 +152,7 @@ class AirPodsQSService : TileService() {
             return
         }
 
-        val clickBehavior = "cycle" // sharedPreferences.getString("qs_click_behavior", "dialog") ?: "dialog"
+        val clickBehavior = sharedPreferences.getString("qs_click_behavior", "cycle") ?: "cycle"
 
         if (clickBehavior == "dialog") {
             launchDialogActivity()

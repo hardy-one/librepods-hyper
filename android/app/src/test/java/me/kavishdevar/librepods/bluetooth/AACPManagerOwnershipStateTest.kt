@@ -37,27 +37,41 @@ class AACPManagerOwnershipStateTest {
     @Test fun malformedSourceDoesNotReplayThePreviousSourceCallback() {
         val manager = AACPManager()
         var sourceCallbacks = 0
+        var otherCallbacks = 0
         manager.setPacketCallback(Proxy.newProxyInstance(
             AACPManager.PacketCallback::class.java.classLoader,
             arrayOf(AACPManager.PacketCallback::class.java)
         ) { _, method, _ ->
-            if (method.name == "onAudioSourceReceived") sourceCallbacks++
+            if (method.name == "onAudioSourceReceived") sourceCallbacks++ else otherCallbacks++
             null
         } as AACPManager.PacketCallback)
         val source = byteArrayOf(4, 0, 4, 0, Opcodes.AUDIO_SOURCE, 0, 6, 5, 4, 3, 2, 1, 2)
         manager.receivePacket(source)
         assertEquals(1, sourceCallbacks)
+        assertEquals(0, otherCallbacks)
         for (length in 6..12) manager.receivePacket(source.copyOf(length))
         manager.receivePacket(source.copyOf().also { it[12] = 99 })
         assertEquals(1, sourceCallbacks)
+        assertEquals(0, otherCallbacks)
         assertEquals("01:02:03:04:05:06", manager.audioSource!!.mac)
         manager.receivePacket(source)
         assertEquals(2, sourceCallbacks)
+        assertEquals(0, otherCallbacks)
         // The generic AACP header can be valid while the Smart Routing sender is incomplete.
+        val controlStatusBefore = manager.getControlCommandStatusSnapshot().size
         for (length in 6..11) {
             manager.receivePacket(ByteArray(length).also {
                 it[0] = 4; it[2] = 4; it[4] = Opcodes.SMART_ROUTING_RESP
             })
+            assertEquals("length=$length", 0, otherCallbacks)
+            assertEquals("length=$length", 2, sourceCallbacks)
+            assertEquals(
+                "length=$length",
+                controlStatusBefore,
+                manager.getControlCommandStatusSnapshot().size
+            )
+            assertFalse("length=$length", manager.owns)
+            assertEquals("length=$length", "01:02:03:04:05:06", manager.audioSource!!.mac)
         }
     }
 }

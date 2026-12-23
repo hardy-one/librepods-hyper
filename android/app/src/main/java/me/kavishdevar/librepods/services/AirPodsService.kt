@@ -369,7 +369,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         var deviceName: String = "AirPods",
         var earDetectionEnabled: Boolean = true,
         var conversationAwarenessPauseMusic: Boolean = false,
-        var showPhoneBatteryInWidget: Boolean = true,
+        var showPhoneBatteryInWidget: Boolean = false,
         var relativeConversationAwarenessVolume: Boolean = true,
         var headGestures: Boolean = true,
         var disconnectWhenNotWearing: Boolean = false,
@@ -397,7 +397,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         var rightTriplePressAction: StemAction = StemAction.defaultActions[StemPressType.TRIPLE_PRESS]!!,
 
         var leftLongPressAction: StemAction = StemAction.defaultActions[StemPressType.LONG_PRESS]!!,
-        var rightLongPressAction: StemAction = StemAction.defaultActions[StemPressType.LONG_PRESS]!!,
+        var rightLongPressAction: StemAction = StemAction.DIGITAL_ASSISTANT,
 
         var cameraAction: StemPressType? = null,
 
@@ -652,28 +652,15 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 if (!contains("conversation_awareness_pause_music")) putBoolean(
                     "conversation_awareness_pause_music", false
                 )
-                if (!contains("personalized_volume")) putBoolean("personalized_volume", false)
                 if (!contains("automatic_ear_detection")) putBoolean(
                     "automatic_ear_detection", true
                 )
-                if (!contains("long_press_nc")) putBoolean("long_press_nc", true)
                 if (!contains("show_phone_battery_in_widget")) putBoolean(
-                    "show_phone_battery_in_widget", true
-                )
-                if (!contains("single_anc")) putBoolean("single_anc", true)
-                if (!contains("long_press_transparency")) putBoolean(
-                    "long_press_transparency", true
-                )
-                if (!contains("conversation_awareness")) putBoolean(
-                    "conversation_awareness", true
+                    "show_phone_battery_in_widget", false
                 )
                 if (!contains("relative_conversation_awareness_volume")) putBoolean(
                     "relative_conversation_awareness_volume", true
                 )
-                if (!contains("long_press_adaptive")) putBoolean("long_press_adaptive", true)
-                if (!contains("loud_sound_reduction")) putBoolean("loud_sound_reduction", true)
-                if (!contains("long_press_off")) putBoolean("long_press_off", false)
-                if (!contains("volume_control")) putBoolean("volume_control", true)
                 if (!contains("head_gestures")) putBoolean("head_gestures", true)
                 if (!contains("disconnect_when_not_wearing")) putBoolean(
                     "disconnect_when_not_wearing", false
@@ -695,8 +682,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     "takeover_when_media_start", false
                 )
 
-                if (!contains("adaptive_strength")) putInt("adaptive_strength", 51)
-                if (!contains("tone_volume")) putInt("tone_volume", 75)
                 if (!contains("conversation_awareness_volume")) putInt(
                     "conversation_awareness_volume", 43
                 )
@@ -734,7 +719,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 )
                 if (!contains("right_long_press_action")) putString(
                     "right_long_press_action",
-                    StemAction.defaultActions[StemPressType.LONG_PRESS]!!.name
+                    "DIGITAL_ASSISTANT"
                 )
                 if (!contains("camera_action")) putString("camera_action", "SINGLE_PRESS")
 
@@ -852,19 +837,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             telephonyManager.registerTelephonyCallback(mainExecutor, phoneStateListener)
         }
 
+        widgetMobileBatteryEnabled = config.showPhoneBatteryInWidget
         if (config.showPhoneBatteryInWidget) {
-            widgetMobileBatteryEnabled = true
-            val batteryChangedIntentFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-            batteryChangedIntentFilter.addAction(AirPodsNotifications.DISCONNECT_RECEIVERS)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(
-                    BatteryChangedIntentReceiver, batteryChangedIntentFilter, RECEIVER_NOT_EXPORTED
-                )
-            } else {
-                @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(
-                    BatteryChangedIntentReceiver, batteryChangedIntentFilter
-                )
-            }
+            registerBatteryChangedReceiver()
         }
         val serviceIntentFilter = IntentFilter().apply {
             addAction("android.bluetooth.device.action.ACL_CONNECTED")
@@ -1643,7 +1618,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 "conversation_awareness_pause_music", false
             ),
             showPhoneBatteryInWidget = sharedPreferences.getBoolean(
-                "show_phone_battery_in_widget", true
+                "show_phone_battery_in_widget", false
             ),
             relativeConversationAwarenessVolume = sharedPreferences.getBoolean(
                 "relative_conversation_awareness_volume", true
@@ -1756,8 +1731,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 preferences.getBoolean(key, false)
 
             "show_phone_battery_in_widget" -> {
-                config.showPhoneBatteryInWidget = preferences.getBoolean(key, true)
+                config.showPhoneBatteryInWidget = preferences.getBoolean(key, false)
                 widgetMobileBatteryEnabled = config.showPhoneBatteryInWidget
+                if (config.showPhoneBatteryInWidget) {
+                    registerBatteryChangedReceiver()
+                } else {
+                    unregisterBatteryChangedReceiver()
+                }
                 updateBattery()
             }
 
@@ -2009,6 +1989,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             if (intent?.action == Intent.ACTION_BATTERY_CHANGED) {
                 ServiceManager.getService()?.updateBattery()
             } else if (intent?.action == AirPodsNotifications.DISCONNECT_RECEIVERS) {
+                ServiceManager.getService()?.onBatteryChangedReceiverDisconnected()
                 try {
                     context?.unregisterReceiver(this)
                 } catch (e: Exception) {
@@ -2016,6 +1997,44 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 }
             }
         }
+    }
+
+    @Volatile
+    private var batteryChangedReceiverRegistered = false
+
+    private fun registerBatteryChangedReceiver() {
+        synchronized(this) {
+            if (batteryChangedReceiverRegistered) return
+            val batteryChangedIntentFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            batteryChangedIntentFilter.addAction(AirPodsNotifications.DISCONNECT_RECEIVERS)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(
+                    BatteryChangedIntentReceiver, batteryChangedIntentFilter, RECEIVER_NOT_EXPORTED
+                )
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(
+                    BatteryChangedIntentReceiver, batteryChangedIntentFilter
+                )
+            }
+            batteryChangedReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterBatteryChangedReceiver() {
+        synchronized(this) {
+            if (!batteryChangedReceiverRegistered) return
+            try {
+                unregisterReceiver(BatteryChangedIntentReceiver)
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "Battery receiver was already unregistered: ${e.message}")
+            } finally {
+                batteryChangedReceiverRegistered = false
+            }
+        }
+    }
+
+    internal fun onBatteryChangedReceiverDisconnected() {
+        batteryChangedReceiverRegistered = false
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -3909,9 +3928,8 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun setName(name: String) {
-        aacpManager.sendRename(name)
-
         if (config.deviceName != name) {
+            aacpManager.sendRename(name)
             config.deviceName = name
             device?.alias = name
             deviceNameCache.onRenamed(name)
@@ -3947,6 +3965,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         clearPacketLogs()
         Log.d(TAG, "Service stopped is being destroyed for some reason!")
 
+        unregisterBatteryChangedReceiver()
         sharedPreferences.unregisterOnSharedPreferenceChangeListener(this)
         if (miLinkReceiverRegistered) {
             miLinkReceiverRegistered = false
