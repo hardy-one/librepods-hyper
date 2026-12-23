@@ -125,6 +125,7 @@ import me.kavishdevar.librepods.utils.HeadTracking
 import me.kavishdevar.librepods.utils.MediaController
 import me.kavishdevar.librepods.utils.PerDeviceNameCache
 import me.kavishdevar.librepods.utils.RenameSendTracker
+import me.kavishdevar.librepods.utils.XposedRemotePrefSync
 import me.kavishdevar.librepods.utils.SystemApisUtils
 import me.kavishdevar.librepods.utils.SystemApisUtils.DEVICE_TYPE_UNTETHERED_HEADSET
 import me.kavishdevar.librepods.utils.SystemApisUtils.METADATA_COMPANION_APP
@@ -1722,7 +1723,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
         when (key) {
             "name" -> config.deviceName = preferences.getString(key, "AirPods") ?: "AirPods"
-            "mac_address" -> macAddress = preferences.getString(key, "") ?: ""
+            "mac_address" -> {
+                macAddress = preferences.getString(key, "") ?: ""
+                XposedRemotePrefSync.syncMacAddress(macAddress)
+            }
             "automatic_ear_detection" -> config.earDetectionEnabled =
                 preferences.getBoolean(key, true)
 

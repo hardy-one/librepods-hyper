@@ -24,6 +24,14 @@ object XposedRemotePrefSync {
         if (pendingHook != null) pending.edit { remove(PREF_VENDOR_ID_HOOK) }
     }
 
+    fun syncMacAddress(macAddress: String) {
+        val service = XposedServiceHolder.service ?: return
+        runCatching {
+            service.getRemotePreferences(REMOTE_PREFS_NAME)
+                .edit { putString(PREF_MAC_ADDRESS, macAddress) }
+        }
+    }
+
     private fun pendingStore(context: Context): SharedPreferences =
         context.getSharedPreferences("xposed_remote_pending", Context.MODE_PRIVATE)
 
