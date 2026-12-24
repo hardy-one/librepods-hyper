@@ -28,6 +28,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import androidx.annotation.VisibleForTesting
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
@@ -217,6 +218,18 @@ class AACPManager {
     @Volatile var audioSource: AudioSource? = null
         private set
 
+    @VisibleForTesting
+    internal var socketProviderForTesting: (() -> BluetoothSocket?)? = null
+
+    @VisibleForTesting
+    internal var transportFactoryForTesting: ((BluetoothSocket) -> SocketTransport)? = null
+
+    private fun transportFor(socket: BluetoothSocket): SocketTransport =
+        transportFactoryForTesting?.invoke(socket) ?: BluetoothSocketTransport(socket)
+
+    private fun currentSocket(): BluetoothSocket? =
+        socketProviderForTesting?.invoke() ?: BluetoothConnectionManager.aacpSocket
+
     internal val heartRateProtocol = AirPodsHeartRateProtocol()
 
     private var lastConnectionPriorityList: Pair<String, String>? = null
@@ -392,11 +405,11 @@ class AACPManager {
         value: ByteArray,
         expectedSocket: BluetoothSocket? = null
     ): Boolean {
-        if (expectedSocket != null && expectedSocket !== BluetoothConnectionManager.aacpSocket) return false
-        val activeSocket = BluetoothConnectionManager.aacpSocket ?: return false
+        val activeSocket = currentSocket() ?: return false
+        if (expectedSocket != null && expectedSocket !== activeSocket) return false
         return sendPacketToTransport(
             createDataPacket(controlPacket),
-            BluetoothSocketTransport(activeSocket),
+            transportFor(activeSocket),
             commandIdentifier = identifier,
             commandValue = value
         )
@@ -1155,16 +1168,17 @@ class AACPManager {
     }
 
     @OptIn(ExperimentalStdlibApi::class)
-    @Synchronized
     fun sendPacket(
         packet: ByteArray,
         expectedSocket: BluetoothSocket? = null,
         commandIdentifier: Byte? = null,
         commandValue: ByteArray? = null
     ): Boolean {
+        val activeSocket = currentSocket() ?: return false
+        if (expectedSocket != null && expectedSocket !== activeSocket) return false
         return sendPacketToTransport(
             packet,
-            expectedSocket?.let(::BluetoothSocketTransport),
+            transportFor(activeSocket),
             commandIdentifier,
             commandValue
         )
@@ -1189,7 +1203,7 @@ class AACPManager {
                 }
             } else null
 
-            if (transport == null || !transport.isConnected) {
+            if (transport == null || synchronized(statusLock) { !transport.isConnected }) {
                 Log.d(TAG, "Can't send packet: Socket not initialized or connected")
                 return false
             }
@@ -1197,8 +1211,10 @@ class AACPManager {
                 Log.d(TAG, "Can't send packet: Socket output stream unavailable")
                 return false
             }
-            output.write(packet)
-            output.flush()
+            synchronized(statusLock) {
+                output.write(packet)
+                output.flush()
+            }
 
             val commandForStatus = if (commandIdentifier != null && commandValue != null) {
                 ControlCommandIdentifiers.fromByte(commandIdentifier)?.let { it to commandValue }
@@ -1236,8 +1252,8 @@ class AACPManager {
             0x00.toByte(),
             0x02.toByte(),
             0x02.toByte(),
-            phone,
-            media
+            media,
+            phone
         )
         val buffer = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
         for (block in 0..3) {
@@ -1247,10 +1263,11 @@ class AACPManager {
         }
         val payload = buffer.array()
         val packet = header + payload
-        sendPacket(packet)
-        this.eqData = eq.copyOf()
-        this.eqOnPhone = phone == 0x01.toByte()
-        this.eqOnMedia = media == 0x01.toByte()
+        if (sendPacket(packet)) {
+            this.eqData = eq.copyOf()
+            this.eqOnPhone = phone == 0x01.toByte()
+            this.eqOnMedia = media == 0x01.toByte()
+        }
     }
 
     fun parseAudioSourceResponse(data: ByteArray): Pair<String, AudioSourceType> {
@@ -1312,15 +1329,19 @@ class AACPManager {
         )
     }
 
-    @Synchronized
     fun disconnected() {
         Log.d(TAG, "Disconnected, clearing state")
-        synchronized(statusLock) { controlCommandStatusList.clear() }
-        owns = false
-        oldConnectedDevices = listOf()
-        connectedDevices = listOf()
-        audioSource = null
-        lastConnectionPriorityList = null
+        synchronized(statusLock) {
+            controlCommandStatusList.clear()
+            owns = false
+            oldConnectedDevices = listOf()
+            connectedDevices = listOf()
+            audioSource = null
+            lastConnectionPriorityList = null
+            eqData = FloatArray(8)
+            eqOnPhone = false
+            eqOnMedia = false
+        }
         heartRateProtocol.reset()
     }
 

@@ -52,10 +52,33 @@ internal class SmartRoutingArbitrator(
         return if (awaiting.isEmpty()) finish(Outcome.ACCEPTED) else null
     }
 
-    @Synchronized fun timeout(id: Long): Result? =
-        if (pending?.id == id && now() >= deadline) finish(Outcome.TIMED_OUT) else null
+    @Synchronized fun timeout(id: Long): Result? {
+        // The caller's coroutine can wake before the elapsed-realtime deadline. Wait
+        // outside the monitor so replies and cancellation can still make progress.
+        val initialRemaining = deadline - now()
+        val waitLimit = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(initialRemaining.coerceAtLeast(0) + 10)
+        while (pending?.id == id) {
+            val remaining = deadline - now()
+            if (remaining <= 0) return finish(Outcome.TIMED_OUT)
+            // An injected clock may be frozen in JVM tests; do not wait forever.
+            if (System.nanoTime() >= waitLimit) return null
+            try {
+                @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+                (this as java.lang.Object).wait(remaining)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return null
+    }
 
-    @Synchronized fun cancel() { pending = null; awaiting.clear() }
+    @Synchronized fun cancel() {
+        pending = null
+        awaiting.clear()
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+        (this as java.lang.Object).notifyAll()
+    }
     @Synchronized fun reset() { cancel(); backoffUntil = 0L }
 
     private fun finish(outcome: Outcome): Result {
