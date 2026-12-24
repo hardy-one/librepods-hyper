@@ -37,7 +37,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.util.Log.e
+import android.util.Log
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -119,12 +119,40 @@ class IslandWindow(private val context: Context) {
                     intent.getParcelableArrayListExtra("data")
                 }
                 updateBatteryDisplay(batteryList)
-            } else if (intent?.action == AirPodsNotifications.DISCONNECT_RECEIVERS) {
-                try {
-                    context?.unregisterReceiver(this)
-                } catch (e: Exception) {
-                    e.printStackTrace()
+            }
+        }
+    }
+
+    private var batteryReceiverRegistered = false
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerBatteryReceiver() {
+        synchronized(this) {
+            unregisterBatteryReceiver()
+            val filter = IntentFilter(AirPodsNotifications.BATTERY_DATA)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    context.registerReceiver(batteryReceiver, filter)
                 }
+                batteryReceiverRegistered = true
+            } catch (e: Exception) {
+                batteryReceiverRegistered = false
+                Log.e("IslandWindow", "Error registering battery receiver: ${e.message}")
+            }
+        }
+    }
+
+    private fun unregisterBatteryReceiver() {
+        synchronized(this) {
+            if (!batteryReceiverRegistered) return
+            try {
+                context.unregisterReceiver(batteryReceiver)
+            } catch (e: Exception) {
+                Log.w("IslandWindow", "Battery receiver was already unregistered: ${e.message}")
+            } finally {
+                batteryReceiverRegistered = false
             }
         }
     }
@@ -165,10 +193,8 @@ class IslandWindow(private val context: Context) {
         }
     }
 
-    @SuppressLint("SetTextI18s", "ClickableViewAccessibility", "UnspecifiedRegisterReceiverFlag",
-        "SetTextI18n"
-    )
-    fun show(name: String, batteryPercentage: Int, context: Context, type: IslandType = IslandType.CONNECTED, reversed: Boolean = false, otherDeviceName: String? = null) {
+    @SuppressLint("SetTextI18s", "ClickableViewAccessibility", "SetTextI18n", "UnusedParameter")
+    fun show(name: String, batteryPercentage: Int, type: IslandType = IslandType.CONNECTED, reversed: Boolean = false, otherDeviceName: String? = null) {
         val previous = activeWindow
         if (previous != null && previous !== this) {
             previous.forceClose()
@@ -235,13 +261,7 @@ class IslandWindow(private val context: Context) {
             batteryBg.visibility = View.VISIBLE
         }
 
-        val batteryIntentFilter = IntentFilter(AirPodsNotifications.BATTERY_DATA)
-        batteryIntentFilter.addAction(AirPodsNotifications.DISCONNECT_RECEIVERS)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(batteryReceiver, batteryIntentFilter, Context.RECEIVER_EXPORTED)
-        } else {
-            context.registerReceiver(batteryReceiver, batteryIntentFilter)
-        }
+        registerBatteryReceiver()
 
         ServiceManager.getService()?.sendBatteryBroadcast()
 
@@ -372,7 +392,7 @@ class IslandWindow(private val context: Context) {
             }
             IslandType.MOVED_TO_OTHER_DEVICE -> {
                 if (otherDeviceName == null || otherDeviceName.isEmpty()) {
-                    e("IslandWindow", "Other device name is null or empty for MOVED_TO_OTHER_DEVICE type")
+                    Log.e("IslandWindow", "Other device name is null or empty for MOVED_TO_OTHER_DEVICE type")
                 }
                 if (reversed) {
                     islandView.findViewById<TextView>(R.id.island_connected_text).text = context.getString(R.string.island_moved_to_other_device_reversed_text)
@@ -666,11 +686,7 @@ class IslandWindow(private val context: Context) {
             if (isClosing) return
             isClosing = true
 
-            try {
-                context.unregisterReceiver(batteryReceiver)
-            } catch (e: Exception) {
-//                e.printStackTrace()
-            }
+            unregisterBatteryReceiver()
 
             ServiceManager.getService()?.islandOpen = false
             if (activeWindow === this) activeWindow = null
@@ -713,14 +729,15 @@ class IslandWindow(private val context: Context) {
         try {
             containerView.visibility = View.GONE
         } catch (e: Exception) {
-            e("IslandWindow", "Error setting visibility: $e")
+            Log.e("IslandWindow", "Error setting visibility: $e")
         }
+        unregisterBatteryReceiver()
         try {
             if (containerView.parent != null) {
                 windowManager.removeView(containerView)
             }
         } catch (e: Exception) {
-            e("IslandWindow", "Error removing view: $e")
+            Log.e("IslandWindow", "Error removing view: $e")
         }
         isClosing = false
         if (activeWindow === this) activeWindow = null
@@ -728,12 +745,12 @@ class IslandWindow(private val context: Context) {
         try {
             springAnimation.cancel()
         } catch (e: Exception) {
-            e("IslandWindow", "Error cancelling spring animation $e")
+            Log.e("IslandWindow", "Error cancelling spring animation $e")
         }
         try {
             flingAnimator.cancel()
         } catch (e: Exception) {
-            e("IslandWindow", "Error cancelling fling animation $e")
+            Log.e("IslandWindow", "Error cancelling fling animation $e")
         }
     }
 
@@ -745,11 +762,7 @@ class IslandWindow(private val context: Context) {
         try {
             isClosing = true
 
-            try {
-                context.unregisterReceiver(batteryReceiver)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+            unregisterBatteryReceiver()
 
             ServiceManager.getService()?.islandOpen = false
             if (activeWindow === this) activeWindow = null

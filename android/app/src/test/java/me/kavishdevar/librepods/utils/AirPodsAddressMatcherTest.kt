@@ -42,10 +42,29 @@ class AirPodsAddressMatcherTest {
     }
 
     @Test
-    fun confirmedXiaomiBatteryAddressAlwaysMatches() {
+    fun confirmedAddressMatchesWhenNoSavedAddressExists() {
         assertTrue(
             AirPodsAddressMatcher.looksLikeAirPods(
-                savedMac.lowercase(), "其他名字", null, savedMac, otherMac
+                savedMac.lowercase(), "其他名字", null, savedMac, null
+            )
+        )
+    }
+
+    @Test
+    fun savedMacOverridesConfirmedAddressFromAnotherDevice() {
+        assertFalse(
+            AirPodsAddressMatcher.looksLikeAirPods(
+                otherMac, "AirPods Pro", null, otherMac, savedMac
+            )
+        )
+        assertFalse(
+            AirPodsAddressMatcher.looksLikeAirPods(
+                savedMac, "AirPods Pro", null, savedMac, otherMac
+            )
+        )
+        assertTrue(
+            AirPodsAddressMatcher.looksLikeAirPods(
+                savedMac.lowercase(), "其他名字", null, savedMac, savedMac
             )
         )
     }
