@@ -35,6 +35,87 @@ import androidx.annotation.RequiresApi
 import me.kavishdevar.librepods.services.ServiceManager
 import kotlin.io.encoding.ExperimentalEncodingApi
 
+internal sealed interface ConversationAwarenessAction {
+    data class PersistBaseline(val volume: Int) : ConversationAwarenessAction
+    data class DuckTo(val volume: Int) : ConversationAwarenessAction
+    data class RestoreTo(val volume: Int) : ConversationAwarenessAction
+    data object PauseMusic : ConversationAwarenessAction
+    data object ClearBaseline : ConversationAwarenessAction
+    data object ScheduleTimeout : ConversationAwarenessAction
+    data object CancelTimeout : ConversationAwarenessAction
+}
+
+/** Pure orchestration of conversation-awareness volume across speaking, manual end and timeout. */
+internal class ConversationAwarenessCoordinator(
+    private var volumePercent: Int = 43,
+    private var relative: Boolean = true,
+    private var pauseMusic: Boolean = false,
+    private val timeoutMs: Long = ConversationAwarenessVolumeGuard.DEFAULT_TIMEOUT_MS
+) {
+    private val guard = ConversationAwarenessVolumeGuard(timeoutMs)
+
+    fun updateConfig(volumePercent: Int, relative: Boolean, pauseMusic: Boolean) {
+        this.volumePercent = volumePercent
+        this.relative = relative
+        this.pauseMusic = pauseMusic
+    }
+
+    val isActive: Boolean get() = guard.isActive
+    val isManualEndLatched: Boolean get() = guard.isManualEndLatched
+
+    fun onStatus(status: Byte, currentVolume: Int, nowMs: Long, maxVolume: Int = MAX_STREAM_VOLUME): List<ConversationAwarenessAction> {
+        if (ConversationAwarenessVolumeGuard.isSpeakingStatus(status)) {
+            return onSpeaking(currentVolume, nowMs, maxVolume)
+        }
+        return onNonSpeaking(status, currentVolume)
+    }
+
+    fun onSpeaking(currentVolume: Int, nowMs: Long, maxVolume: Int = MAX_STREAM_VOLUME): List<ConversationAwarenessAction> {
+        val alreadyActive = guard.isActive
+        guard.onSpeaking(currentVolume, nowMs)
+        if (guard.isManualEndLatched) return listOf(ConversationAwarenessAction.CancelTimeout)
+        val actions = mutableListOf<ConversationAwarenessAction>()
+        if (!alreadyActive) {
+            actions += ConversationAwarenessAction.PersistBaseline(currentVolume)
+        }
+        actions += ConversationAwarenessAction.ScheduleTimeout
+        val target = guard.targetForDuck(currentVolume, maxVolume, volumePercent, relative)
+            ?: currentVolume
+        if (!alreadyActive || currentVolume > target) {
+            actions += ConversationAwarenessAction.DuckTo(target)
+            if (!alreadyActive && pauseMusic) actions += ConversationAwarenessAction.PauseMusic
+        }
+        return actions
+    }
+
+    fun onNonSpeaking(status: Byte, currentVolume: Int): List<ConversationAwarenessAction> =
+        release(guard.onNonSpeaking(status, currentVolume))
+
+    fun endManually(currentVolume: Int): List<ConversationAwarenessAction> =
+        release(guard.endManually(currentVolume))
+
+    fun onTimeout(currentVolume: Int, nowMs: Long): List<ConversationAwarenessAction> {
+        val target = guard.onTimeout(currentVolume, nowMs)
+        if (guard.isActive) return listOf(ConversationAwarenessAction.ScheduleTimeout)
+        return release(target)
+    }
+
+    fun release(currentVolume: Int): List<ConversationAwarenessAction> =
+        release(guard.release(currentVolume))
+
+    private fun release(target: Int?): List<ConversationAwarenessAction> {
+        val actions = mutableListOf<ConversationAwarenessAction>(ConversationAwarenessAction.ClearBaseline)
+        if (target != null) {
+            actions += ConversationAwarenessAction.RestoreTo(target)
+        }
+        return actions
+    }
+
+    companion object {
+        const val MAX_STREAM_VOLUME = 25
+    }
+}
+
 object MediaController {
     private const val PREF_CA_SAVED_VOLUME = "ca_saved_volume_baseline"
     private val volumeGuard = ConversationAwarenessVolumeGuard()
@@ -57,6 +138,11 @@ object MediaController {
     private var lastPlaybackCallbackAt: Long = 0L
     private var lastKnownIsMusicActive: Boolean? = null
     private var remoteAudioFocusRequest: AudioFocusRequest? = null
+    private var coordinator = ConversationAwarenessCoordinator()
+
+    private fun dispatch(actions: List<ConversationAwarenessAction>) {
+        executeConversationAwarenessActions(actions)
+    }
 
     private fun releaseRemoteAudioFocus() {
         val request = remoteAudioFocusRequest ?: return
@@ -126,17 +212,25 @@ object MediaController {
         relativeVolume = sharedPreferences.getBoolean("relative_conversation_awareness_volume", true)
         conversationAwarenessVolume = sharedPreferences.getInt("conversation_awareness_volume", 43)
         conversationAwarenessPauseMusic = sharedPreferences.getBoolean("conversation_awareness_pause_music", false)
+        coordinator = ConversationAwarenessCoordinator(
+            volumePercent = conversationAwarenessVolume,
+            relative = relativeVolume,
+            pauseMusic = conversationAwarenessPauseMusic
+        )
 
         preferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when (key) {
                 "relative_conversation_awareness_volume" -> {
                     relativeVolume = sharedPreferences.getBoolean("relative_conversation_awareness_volume", true)
+                    syncCoordinator()
                 }
                 "conversation_awareness_volume" -> {
                     conversationAwarenessVolume = sharedPreferences.getInt("conversation_awareness_volume", 43)
+                    syncCoordinator()
                 }
                 "conversation_awareness_pause_music" -> {
                     conversationAwarenessPauseMusic = sharedPreferences.getBoolean("conversation_awareness_pause_music", false)
+                    syncCoordinator()
                 }
             }
         }
@@ -323,6 +417,7 @@ object MediaController {
 
     @Synchronized
     fun sendPlayPause() {
+        if (!this::audioManager.isInitialized) return
         if (audioManager.isMusicActive) {
             Log.d("MediaController", "Sending pause because music is active")
             sendPause()
@@ -334,6 +429,7 @@ object MediaController {
 
     @Synchronized
     fun sendPreviousTrack() {
+        if (!this::audioManager.isInitialized) return
         Log.d("MediaController", "Sending previous track")
         audioManager.dispatchMediaKeyEvent(
             KeyEvent(
@@ -352,6 +448,7 @@ object MediaController {
 
     @Synchronized
     fun sendNextTrack() {
+        if (!this::audioManager.isInitialized) return
         Log.d("MediaController", "Sending next track")
         audioManager.dispatchMediaKeyEvent(
             KeyEvent(
@@ -370,6 +467,7 @@ object MediaController {
 
     @Synchronized
     fun sendPause(force: Boolean = false) {
+        if (!this::audioManager.isInitialized) return
         Log.d("MediaController", "Sending pause with iPausedTheMedia: $iPausedTheMedia, userPlayedTheMedia: $userPlayedTheMedia, isMusicActive: ${audioManager.isMusicActive}, force: $force")
         if ((audioManager.isMusicActive) && (!userPlayedTheMedia || force)) {
             iPausedTheMedia = if (force) audioManager.isMusicActive else true
@@ -437,69 +535,25 @@ object MediaController {
     fun startSpeaking() {
         if (!this::audioManager.isInitialized) return
         val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val alreadyActive = volumeGuard.isActive
-        volumeGuard.onSpeaking(current, SystemClock.uptimeMillis())
-        if (volumeGuard.isManualEndLatched) {
-            handler.removeCallbacks(caTimeoutRunnable)
-            return
-        }
-        scheduleConversationAwarenessTimeout()
-
-        if (!alreadyActive) {
-            initialVolume = current
-            sharedPreferences.edit().putInt(PREF_CA_SAVED_VOLUME, current).apply()
-            Log.d("MediaController", "Starting speaking baseline: $current, conversationAwarenessVolume: $conversationAwarenessVolume, relativeVolume: $relativeVolume")
-            val targetVolume = volumeGuard.targetForDuck(
-                current,
-                audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
-                conversationAwarenessVolume,
-                relativeVolume
-            ) ?: current
-            smoothVolumeTransition(current, targetVolume)
-            if (conversationAwarenessPauseMusic) {
-                sendPause(force = true)
-            }
-        } else {
-            // Re-entering or resuming speech within the same session: cancel any pending release and re-apply ducking.
-            cancelVolumeTransition()
-            val targetVolume = volumeGuard.targetForDuck(
-                current,
-                audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
-                conversationAwarenessVolume,
-                relativeVolume
-            ) ?: current
-            if (current > targetVolume) {
-                smoothVolumeTransition(current, targetVolume)
-            }
-        }
+        dispatch(
+            coordinator.onSpeaking(current, SystemClock.uptimeMillis(), audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+        )
     }
 
     @Synchronized
     fun onConversationAwarenessStatus(status: Byte) {
         if (!this::audioManager.isInitialized) return
         val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        volumeGuard.onStatus(status, current, SystemClock.uptimeMillis())
-        if (ConversationAwarenessVolumeGuard.isSpeakingStatus(status)) {
-            startSpeaking()
-            return
-        }
-        val target = volumeGuard.release(current)
-        if (target != null) {
-            finishConversationAwarenessRelease(current, target)
-        } else {
-            clearSavedBaselineAndTimeout()
-        }
+        dispatch(
+            coordinator.onStatus(status, current, SystemClock.uptimeMillis(), audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+        )
     }
 
     @Synchronized
     fun stopSpeaking() {
         if (!this::audioManager.isInitialized) return
         val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val target = volumeGuard.release(current) ?: run {
-            clearSavedBaselineAndTimeout()
-            return
-        }
-        finishConversationAwarenessRelease(current, target)
+        dispatch(coordinator.release(current))
     }
 
     /** Manual end via stem press-and-hold: restore volume and suppress re-duck until speech ends. */
@@ -507,16 +561,43 @@ object MediaController {
     fun endSpeakingManually() {
         if (!this::audioManager.isInitialized) return
         val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val target = volumeGuard.endManually(current)
-        Log.d("MediaController", "Manual conversation awareness end: current=$current, target=$target")
-        if (target != null) {
-            finishConversationAwarenessRelease(current, target)
-        } else {
-            clearSavedBaselineAndTimeout()
+        dispatch(coordinator.endManually(current))
+    }
+
+    private fun executeConversationAwarenessActions(actions: List<ConversationAwarenessAction>) {
+        if (actions.isEmpty()) return
+        if (!this::audioManager.isInitialized || !this::sharedPreferences.isInitialized) return
+        actions.forEach { action ->
+            when (action) {
+                is ConversationAwarenessAction.PersistBaseline -> {
+                    initialVolume = action.volume
+                    sharedPreferences.edit().putInt(PREF_CA_SAVED_VOLUME, action.volume).apply()
+                    Log.d("MediaController", "Starting speaking baseline: ${action.volume}, conversationAwarenessVolume: $conversationAwarenessVolume, relativeVolume: $relativeVolume")
+                }
+                is ConversationAwarenessAction.DuckTo -> smoothVolumeTransition(
+                    fromVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC),
+                    toVolume = action.volume,
+                    maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                )
+                is ConversationAwarenessAction.RestoreTo -> finishConversationAwarenessRelease(action.volume)
+                ConversationAwarenessAction.PauseMusic -> if (conversationAwarenessPauseMusic) sendPause(force = true)
+                ConversationAwarenessAction.ClearBaseline -> {
+                    cancelVolumeTransition()
+                    clearSavedBaselineAndTimeout()
+                    initialVolume = null
+                }
+                ConversationAwarenessAction.ScheduleTimeout -> scheduleConversationAwarenessTimeout()
+                ConversationAwarenessAction.CancelTimeout -> cancelConversationAwarenessTimeout()
+            }
         }
     }
 
-    private fun finishConversationAwarenessRelease(current: Int, target: Int) {
+    private fun syncCoordinator() {
+        coordinator.updateConfig(conversationAwarenessVolume, relativeVolume, conversationAwarenessPauseMusic)
+    }
+
+    private fun finishConversationAwarenessRelease(target: Int) {
+        val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
         Log.d("MediaController", "Restoring conversation awareness volume $current -> $target")
         cancelVolumeTransition()
         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
@@ -528,10 +609,14 @@ object MediaController {
     }
 
     private fun clearSavedBaselineAndTimeout() {
-        handler.removeCallbacks(caTimeoutRunnable)
+        cancelConversationAwarenessTimeout()
         if (this::sharedPreferences.isInitialized) {
             sharedPreferences.edit().remove(PREF_CA_SAVED_VOLUME).apply()
         }
+    }
+
+    private fun cancelConversationAwarenessTimeout() {
+        handler.removeCallbacks(caTimeoutRunnable)
     }
 
     private fun scheduleConversationAwarenessTimeout() {
@@ -539,14 +624,15 @@ object MediaController {
         handler.postDelayed(caTimeoutRunnable, ConversationAwarenessVolumeGuard.DEFAULT_TIMEOUT_MS)
     }
 
+    @Synchronized
     private fun onConversationAwarenessTimeout() {
-        if (!this::audioManager.isInitialized || !volumeGuard.isActive) return
+        if ((!this::audioManager.isInitialized) || !coordinator.isActive) return
         val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val target = volumeGuard.onTimeout(current, SystemClock.uptimeMillis())
-        if (target != null) {
-            Log.w("MediaController", "Conversation awareness timeout; restoring volume $current -> $target")
-            finishConversationAwarenessRelease(current, target)
+        val actions = coordinator.onTimeout(current, SystemClock.uptimeMillis())
+        if (actions.any { it is ConversationAwarenessAction.RestoreTo }) {
+            Log.w("MediaController", "Conversation awareness timeout; restoring volume $current")
         }
+        dispatch(actions)
     }
 
     private fun cancelVolumeTransition() {
@@ -554,17 +640,20 @@ object MediaController {
         volumeTransitionRunnable = null
     }
 
-    private fun smoothVolumeTransition(fromVolume: Int, toVolume: Int) {
+    @Synchronized
+    private fun smoothVolumeTransition(fromVolume: Int, toVolume: Int, maxVolume: Int = ConversationAwarenessCoordinator.MAX_STREAM_VOLUME) {
         cancelVolumeTransition()
         if (fromVolume == toVolume) return
-        Log.d("MediaController", "Smooth volume transition from $fromVolume to $toVolume")
+        val targetVolume = toVolume.coerceIn(0, maxVolume.coerceAtLeast(0))
+        if (fromVolume == targetVolume) return
+        Log.d("MediaController", "Smooth volume transition from $fromVolume to $targetVolume")
         val step = if (fromVolume < toVolume) 1 else -1
         val delay = 50L
         var currentVolume = fromVolume
 
         val runnable = object : Runnable {
             override fun run() {
-                if (currentVolume != toVolume) {
+                if (currentVolume != targetVolume) {
                     currentVolume += step
                     audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, currentVolume, 0)
                     handler.postDelayed(this, delay)

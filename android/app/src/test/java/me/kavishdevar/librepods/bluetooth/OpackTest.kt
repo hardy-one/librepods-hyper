@@ -44,4 +44,28 @@ class OpackTest {
         assertThrows(IllegalArgumentException::class.java) { Opack.decode(ByteArray(999)) }
         assertThrows(IllegalArgumentException::class.java) { Opack.decode(ByteArray(26) { 0xd1.toByte() } + byteArrayOf(1)) }
     }
+    @Test fun extendedStringLengthWidths() {
+        for (width in listOf(1, 2, 4, 8)) {
+            val tag = when (width) { 1 -> 0x61; 2 -> 0x62; 4 -> 0x63; else -> 0x64 }
+            val packet = byteArrayOf(tag.toByte(), 3) + ByteArray(width - 1) + "abc".toByteArray()
+            assertEquals("abc", Opack.decode(packet))
+            assertThrows(IllegalArgumentException::class.java) { Opack.decode(packet.dropLast(1).toByteArray()) }
+        }
+    }
+
+    @Test fun extendedReferenceWidths() {
+        for (width in listOf(1, 2, 4, 8)) {
+            val tag = when (width) { 1 -> 0xc1; 2 -> 0xc2; 4 -> 0xc3; else -> 0xc4 }
+            val packet = byteArrayOf(0xd2.toByte(), 0x41, 0x61, tag.toByte()) + ByteArray(width)
+            assertEquals(listOf("a", "a"), Opack.decode(packet))
+        }
+    }
+
+    @Test fun stringLengthEncodingBoundary() {
+        for (n in listOf(32, 33, 255, 256)) {
+            val value = "x".repeat(n)
+            assertEquals(value, Opack.decode(Opack.encode(value)))
+            assertEquals(when (n) { 32 -> 0x60; 33, 255 -> 0x61; else -> 0x62 }, Opack.encode(value)[0].toInt() and 255)
+        }
+    }
 }

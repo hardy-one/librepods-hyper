@@ -27,7 +27,7 @@ class ControlCommandRepository(
     fun getValue(
         identifier: ControlCommandIdentifiers
     ): ByteArray? {
-        return aacpManager.controlCommandStatusList
+        return aacpManager.getControlCommandStatusSnapshot()
             .find { it.identifier == identifier }
             ?.value
     }
@@ -63,7 +63,7 @@ class ControlCommandRepository(
     }
 
     fun getMap(): Map<ControlCommandIdentifiers, ByteArray> {
-        return aacpManager.controlCommandStatusList.associate {
+        return aacpManager.getControlCommandStatusSnapshot().associate {
             it.identifier to it.value
         }
     }

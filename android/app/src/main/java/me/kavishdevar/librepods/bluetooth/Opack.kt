@@ -128,7 +128,7 @@ internal object Opack {
                 0x35 -> Float.fromBits(integer(4).toInt())
                 0x36 -> Double.fromBits(integer(8))
                 in 0x40..0x64 -> {
-                    val size = if (tag <= 0x60) tag - 0x40 else length(tag - 0x60)
+                    val size = if (tag <= 0x60) tag - 0x40 else length(1 shl (tag - 0x61))
                     try {
                         take(size).decodeToString(throwOnInvalidSequence = true)
                     } catch (error: CharacterCodingException) {
@@ -140,7 +140,7 @@ internal object Opack {
                     take(size)
                 }
                 in 0xa0..0xc4 -> {
-                    val index = if (tag <= 0xc0) tag - 0xa0 else integer(tag - 0xc0).also {
+                    val index = if (tag <= 0xc0) tag - 0xa0 else integer(1 shl (tag - 0xc1)).also {
                         require(it in 0..Int.MAX_VALUE.toLong())
                     }.toInt()
                     require(index in references.indices) { "Invalid OPACK object reference" }

@@ -30,10 +30,12 @@ import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import me.kavishdevar.librepods.utils.BluetoothCryptography
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentSkipListMap
 import kotlin.collections.iterator
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -60,7 +62,23 @@ class BLEManager(private val context: Context) {
         val lidOpen: Boolean = false,
         val color: String = "Unknown",
         val connectionState: String = "Unknown"
-    )
+    ) {
+        fun hasSameSemanticsAs(other: AirPodsStatus): Boolean =
+            address == other.address &&
+                paired == other.paired &&
+                model == other.model &&
+                leftBattery == other.leftBattery &&
+                rightBattery == other.rightBattery &&
+                caseBattery == other.caseBattery &&
+                isLeftInEar == other.isLeftInEar &&
+                isRightInEar == other.isRightInEar &&
+                isLeftCharging == other.isLeftCharging &&
+                isRightCharging == other.isRightCharging &&
+                isCaseCharging == other.isCaseCharging &&
+                lidOpen == other.lidOpen &&
+                color == other.color &&
+                connectionState == other.connectionState
+    }
 
     fun getMostRecentStatus(): AirPodsStatus? {
         return deviceStatusMap.values.maxByOrNull { it.lastSeen }
@@ -79,11 +97,14 @@ class BLEManager(private val context: Context) {
     private var mScanCallback: ScanCallback? = null
     private var airPodsStatusListener: AirPodsStatusListener? = null
     private val deviceStatusMap = ConcurrentHashMap<String, AirPodsStatus>()
-    private val verifiedAddresses = mutableSetOf<String>()
+    private val verifiedAddresses = ConcurrentHashMap.newKeySet<String>()
     private val sharedPreferences: SharedPreferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private var currentGlobalLidState: Boolean? = null
     private var lastBroadcastTime: Long = 0
-    private val processedAddresses = mutableSetOf<String>()
+    @VisibleForTesting
+    internal val processedAddresses = ConcurrentSkipListMap<String, Long>()
+    @VisibleForTesting
+    internal var nowProvider: () -> Long = { System.currentTimeMillis() }
 
     private val lastValidCaseBatteryMap = ConcurrentHashMap<String, Int>()
     private val modelNames = mapOf(
@@ -150,7 +171,7 @@ class BLEManager(private val context: Context) {
             mBluetoothLeScanner = btAdapter.bluetoothLeScanner
 
             val scanSettings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
                 .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
                 .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
                 .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
@@ -245,18 +266,30 @@ class BLEManager(private val context: Context) {
         }
     }
 
-    private fun formatBattery(byteVal: Int): Pair<Boolean, Int> {
-        val charging = (byteVal and 0x80) != 0
-        val level = byteVal and 0x7F
-        return Pair(charging, level)
+    private fun formatBattery(byteVal: Int): Pair<Boolean, Int?> {
+        val raw = byteVal and 0xFF
+        val charging = (raw and 0x80) != 0
+        val level = raw and 0x7F
+        return Pair(charging, level.takeIf { it in 0..100 })
     }
+
+    @VisibleForTesting
+    internal fun hasSameStatusSemantics(current: AirPodsStatus, previous: AirPodsStatus): Boolean =
+        current.hasSameSemanticsAs(previous)
+
+    @VisibleForTesting
+    internal fun sanitizeBatteryLevel(raw: Int): Int? =
+        (raw and 0xFF).takeIf { it != 0xFF && it != 0x7F && it in 0..100 }
 
     private fun processScanResult(result: ScanResult) {
         try {
             val scanRecord = result.scanRecord ?: return
             val address = result.device.address
+            val now = nowProvider()
+            processedAddresses.entries.removeIf { now - it.value > PROCESSED_ADDRESS_TTL_MS }
 
-            if (processedAddresses.contains(address)) {
+            val lastProcessed = processedAddresses[address]
+            if (lastProcessed != null && now - lastProcessed < PROCESSED_ADDRESS_WINDOW_MS) {
                 return
             }
 
@@ -272,8 +305,8 @@ class BLEManager(private val context: Context) {
                 Log.d(TAG, "RPA verified and added to trusted list: $address")
             }
 
-            processedAddresses.add(address)
-            lastBroadcastTime = System.currentTimeMillis()
+            processedAddresses[address] = now
+            lastBroadcastTime = now
 
             val encryptionKey = getEncryptionKeyFromPreferences()
             val decryptedData = if (encryptionKey != null) decryptLastBytes(manufacturerData, encryptionKey) else null
@@ -283,8 +316,7 @@ class BLEManager(private val context: Context) {
                 parseProximityMessage(address, manufacturerData)
             }
 
-            val previousStatus = deviceStatusMap[address]
-            deviceStatusMap[address] = parsedStatus
+            val previousStatus = deviceStatusMap.put(address, parsedStatus)
 
             airPodsStatusListener?.let { listener ->
                 if (previousStatus == null) {
@@ -297,7 +329,7 @@ class BLEManager(private val context: Context) {
                         Log.d(TAG, "Lid state ${if (parsedStatus.lidOpen) "opened" else "closed"} (detected from new device)")
                     }
                 } else {
-                    if (parsedStatus != previousStatus) {
+                    if (!parsedStatus.hasSameSemanticsAs(previousStatus)) {
                         listener.onDeviceStatusChanged(parsedStatus, previousStatus)
                     }
 
@@ -357,13 +389,13 @@ class BLEManager(private val context: Context) {
         val leftByteIndex = if (isFlipped) 2 else 1
         val rightByteIndex = if (isFlipped) 1 else 2
 
-        val (isLeftCharging, leftBattery) = formatBattery(decrypted[leftByteIndex].toInt() and 0xFF)
-        val (isRightCharging, rightBattery) = formatBattery(decrypted[rightByteIndex].toInt() and 0xFF)
+        val (isLeftCharging, leftBattery) = formatBattery(decrypted[leftByteIndex].toInt())
+        val (isRightCharging, rightBattery) = formatBattery(decrypted[rightByteIndex].toInt())
 
         val rawCaseBatteryByte = decrypted[3].toInt() and 0xFF
         val (isCaseCharging, rawCaseBattery) = formatBattery(rawCaseBatteryByte)
 
-        val caseBattery = if (rawCaseBatteryByte == 0xFF || (isCaseCharging && rawCaseBattery == 127)) {
+        val caseBattery = if (rawCaseBattery == null) {
             lastValidCaseBatteryMap[address]
         } else {
             lastValidCaseBatteryMap[address] = rawCaseBattery
@@ -400,6 +432,9 @@ class BLEManager(private val context: Context) {
 
         for (device in staleDevices) {
             deviceStatusMap.remove(device.key)
+            verifiedAddresses.remove(device.key)
+            lastValidCaseBatteryMap.remove(device.key)
+            processedAddresses.remove(device.key)
             Log.d(TAG, "Removed stale device from tracking: ${device.key}")
         }
 
@@ -496,5 +531,7 @@ class BLEManager(private val context: Context) {
         private const val CLEANUP_INTERVAL_MS = 10000L
         private const val STALE_DEVICE_TIMEOUT_MS = 15000L
         private const val LID_CLOSE_TIMEOUT_MS = 2500L
+        private const val PROCESSED_ADDRESS_WINDOW_MS = 300L
+        private const val PROCESSED_ADDRESS_TTL_MS = 60_000L
     }
 }

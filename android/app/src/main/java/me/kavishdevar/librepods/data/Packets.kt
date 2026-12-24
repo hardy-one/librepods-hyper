@@ -149,7 +149,7 @@ class AirPodsNotifications {
             }
         }
 
-        val name: String =
+        val name: String get() =
             when (status) {
                 1 -> "OFF"
                 2 -> "ON"
@@ -193,7 +193,7 @@ class AirPodsNotifications {
         }
 
         fun setBattery(data: ByteArray) {
-            if (data.size != 22) {
+            if (data.size < 16) {
                 return
             }
 //            first = if (data[10].toInt() == BatteryStatus.DISCONNECTED) {
@@ -213,14 +213,16 @@ class AirPodsNotifications {
 //            }
 //            sometimes it shows battery as -1%, just skip all that and set it normally
             first = Battery(
-                data[7].toInt(), data[9].toInt(), data[10].toInt()
+                data[7].toInt() and 0xFF, data[9].toInt() and 0xFF, data[10].toInt() and 0xFF
             )
             second = Battery(
-                data[12].toInt(), data[14].toInt(), data[15].toInt()
+                data[12].toInt() and 0xFF, data[14].toInt() and 0xFF, data[15].toInt() and 0xFF
             )
-            case = Battery(
-                data[17].toInt(), data[19].toInt(), data[20].toInt()
-            )
+            if (data.size >= 21) {
+                case = Battery(
+                    data[17].toInt() and 0xFF, data[19].toInt() and 0xFF, data[20].toInt() and 0xFF
+                )
+            }
         }
 
         fun getBattery(): List<Battery> {

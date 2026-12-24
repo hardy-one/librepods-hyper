@@ -483,7 +483,7 @@ class AirPodsHeartRateProtocol {
 
                 WIRE_LENGTH -> {
                     val length = readVarint(data, cursor, end) ?: return null
-                    if (length.value > Int.MAX_VALUE) return null
+                    if (length.value < 0L || length.value > Int.MAX_VALUE) return null
                     val valueStart = length.next
                     val valueEnd = valueStart + length.value.toInt()
                     if (valueEnd < valueStart || valueEnd > end) return null
