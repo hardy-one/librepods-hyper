@@ -38,13 +38,19 @@ import com.android.billingclient.api.queryPurchasesAsync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 
 const val TAG = "PlayBillingProvider"
 
 private const val PREMIUM_PRODUCT_ID = "librepods.advanced_features.v2"
+private const val RECONNECT_DELAY_MS = 3_000L
+
+internal fun BillingResult.isOk(): Boolean = responseCode == BillingClient.BillingResponseCode.OK
 
 class PlayBillingProvider(
     context: Context
@@ -75,7 +81,7 @@ class PlayBillingProvider(
     private fun connect() {
         billingClient.startConnection(object : BillingClientStateListener {
             override fun onBillingSetupFinished(result: BillingResult) {
-                if (result.responseCode == BillingClient.BillingResponseCode.OK) {
+                if (result.isOk()) {
                     scope.launch {
                         queryProductDetails()
                         queryExistingPurchases()
@@ -86,12 +92,19 @@ class PlayBillingProvider(
             }
 
             override fun onBillingServiceDisconnected() {
-                connect()
+                scope.launch {
+                    delay(RECONNECT_DELAY_MS)
+                    if (currentCoroutineContext().isActive) connect()
+                }
             }
         })
     }
 
     private suspend fun queryProductDetails() {
+        if (!billingClient.isReady) {
+            Log.w(TAG, "queryProductDetails skipped: billing client not ready")
+            return
+        }
         val params = QueryProductDetailsParams.newBuilder()
             .setProductList(
                 listOf(
@@ -103,7 +116,7 @@ class PlayBillingProvider(
             ).build()
 
         val result = billingClient.queryProductDetails(params)
-        if (result.billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
+        if (result.billingResult.isOk()) {
             productDetails = result.productDetailsList?.firstOrNull()
             Log.d(TAG, "Product loaded: ${productDetails?.name}")
             val priceString = productDetails
@@ -119,15 +132,27 @@ class PlayBillingProvider(
     }
 
     private suspend fun queryExistingPurchases() {
+        if (!billingClient.isReady) {
+            Log.w(TAG, "queryExistingPurchases skipped: billing client not ready")
+            return
+        }
         val result = billingClient.queryPurchasesAsync(
             QueryPurchasesParams.newBuilder()
                 .setProductType(BillingClient.ProductType.INAPP)
                 .build()
         )
-        processPurchases(result.purchasesList)
+        if (result.billingResult.isOk()) {
+            processPurchases(result.purchasesList)
+        } else {
+            Log.w(TAG, "queryPurchasesAsync failed: ${result.billingResult.debugMessage}")
+        }
     }
 
     override fun purchase(activity: Activity) {
+        if (!billingClient.isReady) {
+            Log.e(TAG, "Billing client not ready")
+            return
+        }
         val details = productDetails ?: run {
             Log.e(TAG, "Product details not loaded yet")
             return

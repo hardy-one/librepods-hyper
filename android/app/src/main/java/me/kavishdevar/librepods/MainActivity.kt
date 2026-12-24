@@ -45,7 +45,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.edit
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
-import com.google.android.play.core.review.ReviewManagerFactory
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import me.kavishdevar.librepods.data.AirPodsNotifications
 import me.kavishdevar.librepods.data.ControlCommandRepository
@@ -97,6 +96,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                boundToService = false
                 Log.d("MainActivity", "Service disconnected")
             }
         }
@@ -220,7 +220,7 @@ fun Main(
                 !alreadyPrompted &&
                 (now - firstConn) > oneDay
             ) {
-                triggerReviewFlow(context as? Activity ?: return@LaunchedEffect)
+                triggerPlayReviewFlow(context as? Activity ?: return@LaunchedEffect)
 
                 sharedPreferences.edit {
                     putBoolean("review_prompted", true)
@@ -238,15 +238,4 @@ fun Main(
         onboardingComplete = onOnboardingComplete,
         airPodsViewModel = airPodsViewModel
     )
-}
-
-private fun triggerReviewFlow(activity: Activity) {
-    val manager = ReviewManagerFactory.create(activity)
-    val request = manager.requestReviewFlow()
-    request.addOnCompleteListener { task ->
-        if (task.isSuccessful) {
-            val reviewInfo = task.result
-            manager.launchReviewFlow(activity, reviewInfo)
-        }
-    }
 }
