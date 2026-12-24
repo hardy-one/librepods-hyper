@@ -86,7 +86,7 @@ fun AppNavGraph(
                         }
                     Screen.AirPodsSettings ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             AirPodsSettingsRoute(
                                 viewModel = airPodsViewModel,
                                 navigateToRename = { navigate(Screen.Rename) },
@@ -112,12 +112,14 @@ fun AppNavGraph(
                                 navigateToCallControlScreen = { navigate(Screen.CallControl(it)) },
                                 navigateToMicrophoneSettings = { navigate(Screen.MicrophoneSettings) },
                             )
+                            }
                         }
 
                     Screen.Rename ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             RenameScreen(airPodsViewModel)
+                            }
                         }
 
                     Screen.AppSettings ->
@@ -139,46 +141,52 @@ fun AppNavGraph(
 
                     Screen.HeadTracking ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             HeadTrackingScreen(airPodsViewModel, ::navigateToPurchase)
+                            }
                         }
 
                     Screen.Accessibility ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             AccessibilitySettingsScreen(
                                 viewModel = airPodsViewModel,
                                 navigateToPurchase = ::navigateToPurchase,
                                 navigateToTransparencyCustomization = { navigate(Screen.TransparencyCustomization) }
                             )
+                            }
                         }
 
                     Screen.TransparencyCustomization ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             TransparencySettingsScreen(airPodsViewModel)
+                            }
                         }
 
                     Screen.HearingAid ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             HearingAidScreen(
                                 viewModel = airPodsViewModel,
                                 onNavigateHearingAidAdjustments = { navigate(Screen.HearingAidAdjustments) },
                                 onNavigateHearingTest = { navigate(Screen.UpdateHearingTest) },
                             )
+                            }
                         }
 
                     Screen.HearingAidAdjustments ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             HearingAidAdjustmentsScreen(airPodsViewModel)
+                            }
                         }
 
                     Screen.AdaptiveStrength ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             AdaptiveStrengthScreen(airPodsViewModel, ::navigateToPurchase)
+                            }
                         }
 
 //                Screen.CameraControl ->
@@ -193,22 +201,26 @@ fun AppNavGraph(
 
                     Screen.UpdateHearingTest ->
                         NavEntry(screen) {
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             UpdateHearingTestRoute(airPodsViewModel)
+                            }
                         }
 
                     Screen.VersionInfo ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             VersionScreen(airPodsViewModel)
+                            }
                         }
 
                     Screen.HearingProtection ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             HearingProtectionScreen(
                                 viewModel = airPodsViewModel,
                                 navigateToPurchase = ::navigateToPurchase
                             )
+                            }
                         }
 
                     Screen.Purchase ->
@@ -219,23 +231,25 @@ fun AppNavGraph(
 
                     Screen.Equalizer ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             EqualizerRoute(airPodsViewModel)
+                            }
                         }
 
                     is Screen.LongPress ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             LongPress(
                                 viewModel = airPodsViewModel,
                                 name = screen.bud,
                                 navigateToPurchase = ::navigateToPurchase
                             )
+                            }
                         }
 
                     is Screen.CallControl ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             CallControlScreen(
                                 viewModel = airPodsViewModel,
                                 action = screen.action,
@@ -249,12 +263,14 @@ fun AppNavGraph(
                                     )
                                 }
                             )
+                            }
                         }
 
                     is Screen.MicrophoneSettings ->
                         NavEntry(screen) {
-                            if (!airPodsViewModel.isReady) LoadingScreen()
+                            if (!airPodsViewModel.isReady) { LoadingScreen() } else {
                             MicrophoneSettingsRoute(viewModel = airPodsViewModel)
+                            }
                         }
 
                     is Screen.ReleaseNotes ->

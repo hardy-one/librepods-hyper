@@ -340,7 +340,7 @@ fun StyledSlider(
                                                 snapIfClose(
                                                     newValue,
                                                     snapPoints,
-                                                    snapThreshold
+                                                    snapThreshold * (valueRange.endInclusive - valueRange.start)
                                                 )
                                             } else {
                                                 newValue
@@ -632,7 +632,7 @@ fun StyledSlider(
                                                         if (snapPoints.isNotEmpty()) snapIfClose(
                                                             targetValue,
                                                             snapPoints,
-                                                            snapThreshold,
+                                                            snapThreshold * (valueRange.endInclusive - valueRange.start),
                                                         ) else targetValue
                                                     onValueChange(snappedValue)
                                                 }

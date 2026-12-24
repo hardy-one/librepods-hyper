@@ -15,6 +15,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -37,7 +39,10 @@ fun NavigationRoot(
     onboardingComplete: () -> Unit = {},
     airPodsViewModel: AirPodsViewModel
 ) {
-    val backStack = remember {
+    val backStack = rememberSaveable(saver = Saver(
+        save = { ArrayList(it) },
+        restore = { saved -> mutableStateListOf<Screen>().apply { addAll(saved) } }
+    )) {
         mutableStateListOf(
             when {
                 showOnboarding -> Screen.Onboarding
@@ -74,7 +79,7 @@ fun NavigationRoot(
         Screen.Troubleshooting -> stringResource(R.string.troubleshooting)
         Screen.UpdateHearingTest -> stringResource(R.string.update_hearing_test)
         Screen.VersionInfo -> stringResource(R.string.version)
-        is Screen.CallControl -> currentScreen.action
+        is Screen.CallControl -> stringResource(if (currentScreen.action == me.kavishdevar.librepods.presentation.screens.CALL_ACTION_MUTE) R.string.mute_unmute else R.string.hang_up)
         Screen.MicrophoneSettings -> stringResource(R.string.microphone_mode)
         Screen.ReleaseNotes -> ""
     }
@@ -176,7 +181,7 @@ fun NavigationRoot(
         visible = currentScreen.showTopBar,
         title = title,
         showBackButton = backStack.size > 1,
-        onNavigateBack = { backStack.removeAt(backStack.lastIndex) },
+        onNavigateBack = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) },
         actionButtons = actionButtons
     ) {
         AppNavGraph(

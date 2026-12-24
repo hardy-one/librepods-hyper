@@ -357,7 +357,7 @@ fun AirPodsSettingsScreen(
                 }
                 item(key = "listening_mode") {
                     NoiseControlSettings(
-                        showOffListeningMode = state.offListeningMode,
+                        showOffListeningMode = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.ALLOW_OFF_OPTION]?.getOrNull(0) == 0x01.toByte(),
                         noiseControlModeValue = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE]?.getOrNull(
                             0
                         )?.toInt() ?: 3,
@@ -466,7 +466,7 @@ fun AirPodsSettingsScreen(
                 val loudSoundReductionCapability =
                     model.capabilities.contains(Capability.LOUD_SOUND_REDUCTION)
                 val adaptiveAudioCapability =
-                    model.capabilities.contains(Capability.ADAPTIVE_VOLUME)
+                    model.capabilities.contains(Capability.ADAPTIVE_AUDIO)
 
                 val adaptiveVolumeChecked =
                     state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.ADAPTIVE_VOLUME_CONFIG]?.getOrNull(
@@ -490,7 +490,7 @@ fun AirPodsSettingsScreen(
                             checked
                         )
                     },
-                    conversationAwarenessChecked = conversationAwarenessChecked && state.isPremium,
+                    conversationAwarenessChecked = conversationAwarenessChecked,
                     onConversationAwarenessCheckedChange = { checked ->
                         setControlCommandBoolean(
                             AACPManager.Companion.ControlCommandIdentifiers.CONVERSATION_DETECT_CONFIG,

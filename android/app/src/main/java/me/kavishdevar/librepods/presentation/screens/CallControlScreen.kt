@@ -31,6 +31,8 @@ import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
 import me.kavishdevar.librepods.presentation.viewmodel.AirPodsViewModel
 
+const val CALL_ACTION_MUTE = "mute_unmute"
+const val CALL_ACTION_HANG_UP = "hang_up"
 
 /**
  * CALL_MANAGEMENT_CONFIG byte[1]: `0x03` => mute/unmute is single press, `0x02` => mute/unmute
@@ -69,13 +71,11 @@ fun CallControlScreen(viewModel: AirPodsViewModel, action: String, onCallControl
 
     val pressOnceText = stringResource(R.string.press_once)
     val pressTwiceText = stringResource(R.string.press_twice)
-    val muteUnmuteText = stringResource(R.string.mute_unmute)
 
-    val actionIsMuteUnmute = action == muteUnmuteText
-    val singlePressAction = if (isSinglePressAction(actionIsMuteUnmute, flipped)) pressOnceText else pressTwiceText
+    val actionIsMuteUnmute = action == CALL_ACTION_MUTE
 
     // Derived directly from collected state on every recomposition: no keyless `remember`.
-    val pressOnceIsAction = singlePressAction == pressOnceText
+    val pressOnceIsAction = isSinglePressAction(actionIsMuteUnmute, flipped)
     // Semantic mapping: selecting "Press Once" assigns that gesture to the edited action.
     val pressOnceFlippedValue = callControlFlippedValue(actionIsMuteUnmute, selectedIsPressOnce = true)
     val pressTwiceFlippedValue = callControlFlippedValue(actionIsMuteUnmute, selectedIsPressOnce = false)

@@ -54,6 +54,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -79,6 +80,9 @@ import me.kavishdevar.librepods.presentation.viewmodel.AirPodsViewModel
 import me.kavishdevar.librepods.presentation.viewmodel.demoState
 
 private const val TAG = "UpdateHearingTestScreen"
+
+internal fun hearingTestTextAfterEcho(current: String, deviceValue: Float, focused: Boolean): String =
+    if (focused || current.toFloatOrNull() == deviceValue) current else deviceValue.toString()
 
 @Composable
 fun UpdateHearingTestRoute(viewModel: AirPodsViewModel) {
@@ -151,6 +155,8 @@ fun UpdateHearingTestScreen(
 
         var leftEqText by remember { mutableStateOf(List(8) { "" }) }
         var rightEqText by remember { mutableStateOf(List(8) { "" }) }
+        var focusedLeftIndex by remember { mutableStateOf<Int?>(null) }
+        var focusedRightIndex by remember { mutableStateOf<Int?>(null) }
         var earToneSettings by remember {
             mutableStateOf(
                 EarToneSettings(
@@ -168,10 +174,10 @@ fun UpdateHearingTestScreen(
         LaunchedEffect(state.hearingAidData) {
             val parsed = parseHearingAidSettingsResponse(state.hearingAidData)
             if (parsed != null) {
-                leftEQ.value = parsed.leftEQ.copyOf()
-                rightEQ.value = parsed.rightEQ.copyOf()
-                leftEqText = parsed.leftEQ.map { it.toString() }
-                rightEqText = parsed.rightEQ.map { it.toString() }
+                leftEQ.value = parsed.leftEQ.copyOf().also { values -> focusedLeftIndex?.let { values[it] = leftEQ.value[it] } }
+                rightEQ.value = parsed.rightEQ.copyOf().also { values -> focusedRightIndex?.let { values[it] = rightEQ.value[it] } }
+                leftEqText = parsed.leftEQ.mapIndexed { index, value -> hearingTestTextAfterEcho(leftEqText[index], value, focusedLeftIndex == index) }
+                rightEqText = parsed.rightEQ.mapIndexed { index, value -> hearingTestTextAfterEcho(rightEqText[index], value, focusedRightIndex == index) }
                 conversationBoostEnabled.value = parsed.leftConversationBoost
                 tone.floatValue = parsed.leftTone
                 ambientNoiseReduction.floatValue = parsed.leftAmbientNoiseReduction
@@ -186,7 +192,7 @@ fun UpdateHearingTestScreen(
                     leftAmbientNoiseReduction = parsed.leftAmbientNoiseReduction,
                     rightAmbientNoiseReduction = parsed.rightAmbientNoiseReduction,
                 )
-                userEdited = false
+                if (focusedLeftIndex == null && focusedRightIndex == null) userEdited = false
                 Log.d(TAG, "Updated hearing aid settings from notification")
             } else {
                 Log.w(TAG, "Failed to parse hearing aid settings from notification")
@@ -282,7 +288,7 @@ fun UpdateHearingTestScreen(
                         fontFamily = FontFamily(Font(R.font.sf_pro)),
                         fontSize = 14.sp
                     ),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).onFocusChanged { focusedLeftIndex = if (it.isFocused) index else if (focusedLeftIndex == index) null else focusedLeftIndex }
                 )
                 OutlinedTextField(
                     value = rightEqText.getOrElse(index) { "" },
@@ -303,7 +309,7 @@ fun UpdateHearingTestScreen(
                         fontFamily = FontFamily(Font(R.font.sf_pro)),
                         fontSize = 14.sp
                     ),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).onFocusChanged { focusedRightIndex = if (it.isFocused) index else if (focusedRightIndex == index) null else focusedRightIndex }
                 )
             }
         }

@@ -145,7 +145,7 @@ fun LongPress(viewModel: AirPodsViewModel, name: String, navigateToPurchase: () 
                 title = stringResource(R.string.listening_mode),
                 description = stringResource(R.string.press_and_hold_listening_mode_description)
             ) {
-                if (state.offListeningMode) {
+                if (state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.ALLOW_OFF_OPTION]?.getOrNull(0) == 0x01.toByte()) {
                     StyledListItem(
                         name = stringResource(R.string.off),
                         description = stringResource(R.string.listening_mode_off_description),

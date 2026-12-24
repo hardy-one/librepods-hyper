@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.presentation.settings.PremiumStatus
 import me.kavishdevar.librepods.presentation.settings.computeEffectivePremium
@@ -201,6 +202,7 @@ class AirPodsViewModel(
     private lateinit var sharedPreferences: SharedPreferences
     private lateinit var appContext: Context
     private lateinit var service: AirPodsService
+    private val deviceWriteMutex = kotlinx.coroutines.sync.Mutex()
     private lateinit var controlRepo: ControlCommandRepository
     private var preferencesListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var broadcastRegistered = false
@@ -285,6 +287,7 @@ class AirPodsViewModel(
 
 
     fun setHeartRateMonitoringEnabled(enabled: Boolean) {
+        if (!::service.isInitialized) return
         if (!isDemoMode) service.setHeartRateMonitoringEnabled(enabled)
     }
 
@@ -316,24 +319,27 @@ class AirPodsViewModel(
 //    }
 
     fun setCustomEq(low: Int, mid: Int, high: Int) {
+        if (!::service.isInitialized) return
         require(low in 0..100)
         require(mid in 0..100)
         require(high in 0..100)
         val updatedEq = _uiState.value.customEq.copy(low = low, mid = mid, high = high)
-        service.aacpManager.sendCustomEqPacket(updatedEq)
-        _uiState.update {
-            it.copy(
-                customEq = updatedEq
-            )
+        _uiState.update { it.copy(customEq = updatedEq) }
+        viewModelScope.launch {
+            deviceWriteMutex.withLock {
+                kotlinx.coroutines.withContext(Dispatchers.IO) { service.aacpManager.sendCustomEqPacket(updatedEq) }
+            }
         }
     }
 
     fun setCustomEqEnabled(enabled: Boolean) {
-        service.aacpManager.sendCustomEqPacket(_uiState.value.customEq.copy(state = if (enabled) 2 else 1))
-        _uiState.update {
-            it.copy(
-                customEq = it.customEq.copy(state = if (enabled) 2 else 1)
-            )
+        if (!::service.isInitialized) return
+        val updatedEq = _uiState.value.customEq.copy(state = if (enabled) 2 else 1)
+        _uiState.update { it.copy(customEq = updatedEq) }
+        viewModelScope.launch {
+            deviceWriteMutex.withLock {
+                kotlinx.coroutines.withContext(Dispatchers.IO) { service.aacpManager.sendCustomEqPacket(updatedEq) }
+            }
         }
     }
 
@@ -344,7 +350,7 @@ class AirPodsViewModel(
     }
 
     private fun loadName() {
-        val name = sharedPreferences.getString("name", "AirPods Pro")!!
+        val name = sharedPreferences.getString("name", "AirPods Pro") ?: "AirPods Pro"
         _uiState.update { it.copy(deviceName = name) }
     }
 
@@ -517,6 +523,7 @@ class AirPodsViewModel(
 
     // I'm lazy, sorry.
     fun observeAACP() {
+        if (!::service.isInitialized) return
         val identifiersList = listOf(
             ControlCommandIdentifiers.MIC_MODE,
             ControlCommandIdentifiers.DOUBLE_CLICK_INTERVAL,
@@ -554,6 +561,7 @@ class AirPodsViewModel(
     }
 
     fun loadCurrentStatus() {
+        if (!::service.isInitialized) return
         if (isDemoMode) return
         service.let { service ->
             _uiState.update {
@@ -632,6 +640,7 @@ class AirPodsViewModel(
     }
 
     fun setDynamicEndOfCharge(enabled: Boolean) {
+        if (!::service.isInitialized) return
         service.aacpManager.sendControlCommand(ControlCommandIdentifiers.DYNAMIC_END_OF_CHARGE.value, enabled)
         sharedPreferences.edit { putBoolean("dynamic_end_of_charge", enabled) }
         _uiState.update {
@@ -679,46 +688,55 @@ class AirPodsViewModel(
     }
 
     fun reconnectFromSavedMac() {
+        if (!::service.isInitialized) return
         service.reconnectFromSavedMac()
     }
 
     fun setName(name: String) {
+        if (!::service.isInitialized) return
         service.setName(name)
     }
 
     fun startHeadTracking() {
+        if (!::service.isInitialized) return
         service.startHeadTracking()
         _uiState.update { it.copy(headTrackingActive = true) }
     }
 
     fun stopHeadTracking() {
+        if (!::service.isInitialized) return
         service.stopHeadTracking()
         _uiState.update { it.copy(headTrackingActive = false) }
     }
 
     fun setATTCharacteristicValue(handle: ATTHandles, value: ByteArray) {
+        if (!::service.isInitialized) return
         when (handle) {
             // ideally should be using a different viewmodel for ATT based things because there are a lot of values, and I am not going to add all to this state, but there's loudsoundreduction.
             ATTHandles.LOUD_SOUND_REDUCTION -> {
-                _uiState.value = _uiState.value.copy(loudSoundReductionEnabled = value[0].toInt() == 0x01)
+                _uiState.update { it.copy(loudSoundReductionEnabled = value.getOrNull(0)?.toInt() == 0x01) }
             }
             ATTHandles.HEARING_AID -> {
-                _uiState.value = _uiState.value.copy(hearingAidData = value)
+                _uiState.update { it.copy(hearingAidData = value.copyOf()) }
             }
             ATTHandles.TRANSPARENCY -> {
-                _uiState.value = _uiState.value.copy(transparencyData = value)
+                _uiState.update { it.copy(transparencyData = value.copyOf()) }
             }
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                service.attManager.writeCharacteristic(handle, value)
-            } catch (e: Exception) {
-                e.printStackTrace()
+        val bytes = value.copyOf()
+        viewModelScope.launch {
+            deviceWriteMutex.withLock {
+                try {
+                    kotlinx.coroutines.withContext(Dispatchers.IO) { service.attManager.writeCharacteristic(handle, bytes) }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
             }
         }
     }
 
     fun loadATT() {
+        if (!::service.isInitialized) return
         val loudSoundReduction = service.attManager.getCharacteristic(ATTHandles.LOUD_SOUND_REDUCTION) ?: byteArrayOf()
         val loudSoundReductionEnabled = if (loudSoundReduction.isNotEmpty()) {
             loudSoundReduction[0].toInt() == 1
@@ -735,6 +753,7 @@ class AirPodsViewModel(
     }
 
     fun observeATT() {
+        if (!::service.isInitialized) return
         viewModelScope.launch(Dispatchers.IO) {
             service.attManager.enableNotification(ATTCCCDHandles.HEARING_AID)
             service.attManager.enableNotification(ATTCCCDHandles.TRANSPARENCY)
@@ -789,6 +808,7 @@ class AirPodsViewModel(
     }
 
     fun sendPhoneMediaEQ(eq: FloatArray, phoneByte: Byte, mediaByte: Byte) {
+        if (!::service.isInitialized) return
         service.aacpManager.sendPhoneMediaEQ(eq, phoneByte, mediaByte)
     }
 
@@ -822,6 +842,7 @@ class AirPodsViewModel(
     }
 
     fun disconnect() {
+        if (!::service.isInitialized) return
         if (isDemoMode) {
             isDemoMode = false
             _uiState.update {

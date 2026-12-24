@@ -119,6 +119,7 @@ fun StyledButton(
                     Button(
                         modifier = modifier.height(48.dp),
                         onClick = onClick,
+                        enabled = enabled,
                         content = content
                     )
                 }
@@ -126,6 +127,7 @@ fun StyledButton(
                     FilledTonalButton(
                         modifier = modifier.height(48.dp),
                         onClick = onClick,
+                        enabled = enabled,
                         content = content,
                         colors = ButtonDefaults.filledTonalButtonColors(containerColor = surfaceColor)
                     )
@@ -135,6 +137,7 @@ fun StyledButton(
                     OutlinedButton(
                         modifier = modifier.height(48.dp),
                         onClick = onClick,
+                        enabled = enabled,
                         content = content
                     )
                 }
@@ -143,6 +146,7 @@ fun StyledButton(
                     TextButton(
                         modifier = modifier.height(48.dp),
                         onClick = onClick,
+                        enabled = enabled,
                         content = content
                     )
                 }
@@ -319,6 +323,7 @@ half4 main(float2 coord) {
                     )
                     .clickable(
                         interactionSource = null,
+                        enabled = enabled,
                         indication = null,
                         role = Role.Button,
                         onClick = {

@@ -53,6 +53,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
@@ -64,7 +65,7 @@ import me.kavishdevar.librepods.bluetooth.AACPManager
 import me.kavishdevar.librepods.data.HearingAidSettings
 import me.kavishdevar.librepods.data.parseHearingAidSettingsResponse
 import me.kavishdevar.librepods.data.sendHearingAidSettingsNow
-import me.kavishdevar.librepods.data.shouldApplyDeviceEcho
+import me.kavishdevar.librepods.presentation.settings.DeviceEchoPolicy
 import me.kavishdevar.librepods.presentation.components.StyledSlider
 import me.kavishdevar.librepods.presentation.components.StyledToggle
 import me.kavishdevar.librepods.presentation.settings.EarToneSettings
@@ -121,17 +122,25 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
     }
     var userEdited by remember { mutableStateOf(false) }
     var lastEditAtMillis by remember { mutableLongStateOf(0L) }
+    var editGeneration by remember { mutableLongStateOf(0L) }
+    var lastSent by remember { mutableStateOf<HearingAidSettings?>(null) }
 
     fun markEdited() {
         userEdited = true
         lastEditAtMillis = System.currentTimeMillis()
+        editGeneration++
     }
 
     LaunchedEffect(state.hearingAidData) {
         val parsed = parseHearingAidSettingsResponse(state.hearingAidData) ?: return@LaunchedEffect
-        if (!shouldApplyDeviceEcho(userEdited, lastEditAtMillis, System.currentTimeMillis())) {
-            return@LaunchedEffect
+        val generation = editGeneration
+        when (val decision = DeviceEchoPolicy.decide(parsed, lastSent, lastEditAtMillis.takeIf { userEdited }, System.currentTimeMillis())) {
+            DeviceEchoPolicy.Decision.Ignore -> return@LaunchedEffect
+            is DeviceEchoPolicy.Decision.ApplyAfter -> delay(decision.delayMillis)
         }
+        if (!DeviceEchoPolicy.canApply(generation, editGeneration)) return@LaunchedEffect
+        if (lastSent == parsed) return@LaunchedEffect
+        pendingSettings.set(null)
         userEdited = false
         val amplification = splitEarAmplifications(parsed.leftAmplification, parsed.rightAmplification)
         amplificationSliderValue.floatValue = amplification.netAmplification
@@ -177,14 +186,16 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
                 )
             }
         }
-            .filterNotNull()
             .distinctUntilChanged()
+            .filterNotNull()
             .onEach { pendingSettings.set(it) }
             .debounce(100.milliseconds)
             .collect { settings ->
-                pendingSettings.compareAndSet(settings, null)
+                if (!pendingSettings.compareAndSet(settings, null)) return@collect
                 Log.d(TAG, "Updated settings: $settings")
-                sendHearingAidSettingsNow(latestData.value, settings, viewModel::setATTCharacteristicValue)
+                if (sendHearingAidSettingsNow(latestData.value, settings, viewModel::setATTCharacteristicValue)) {
+                    lastSent = settings
+                }
             }
     }
 

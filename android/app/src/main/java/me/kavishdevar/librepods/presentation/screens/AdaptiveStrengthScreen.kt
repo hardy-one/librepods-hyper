@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -101,18 +102,33 @@ fun AdaptiveStrengthScreen(viewModel: AirPodsViewModel, navigateToPurchase: () -
         }
         var job by remember { mutableStateOf<Job?>(null) }
         val scope = rememberCoroutineScope()
+        var pendingValue by remember { mutableStateOf<Float?>(null) }
+        DisposableEffect(viewModel) {
+            onDispose {
+                job?.cancel()
+                pendingValue?.let {
+                    viewModel.setControlCommandValue(
+                        AACPManager.Companion.ControlCommandIdentifiers.AUTO_ANC_STRENGTH,
+                        byteArrayOf((100 - it).toInt().toByte())
+                    )
+                }
+                pendingValue = null
+            }
+        }
         StyledSlider(
             label = stringResource(R.string.customize_adaptive_audio),
             value = sliderValue,
             onValueChange = {
                 sliderValue = it
                 job?.cancel()
+                pendingValue = it
                 job = scope.launch {
                     delay(150)
                     viewModel.setControlCommandValue(
                         AACPManager.Companion.ControlCommandIdentifiers.AUTO_ANC_STRENGTH,
                         byteArrayOf((100 - it).toInt().toByte())
                     )
+                    pendingValue = null
                 }
             },
             valueRange = 0f..100f,

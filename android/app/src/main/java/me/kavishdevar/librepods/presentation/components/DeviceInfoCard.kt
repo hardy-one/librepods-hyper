@@ -1,6 +1,7 @@
 package me.kavishdevar.librepods.presentation.components
 
 import android.os.Build
+import me.kavishdevar.librepods.presentation.settings.currentSdkVersionLabel
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import me.kavishdevar.librepods.R
@@ -29,7 +30,7 @@ fun DeviceInfoCard() {
 
         StyledListItem(
             name = stringResource(R.string.version),
-            description = "${Build.ID} (${Build.VERSION.SDK_INT_FULL})",
+            description = "${Build.ID} (SDK ${currentSdkVersionLabel()})",
             enabled = false
         )
 
