@@ -456,6 +456,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     companion object {
         private const val PREF_DEVICE_NAMES_BY_MAC = "device_names_by_mac_v1"
         private const val PREF_OFF_LISTENING_MODE = "off_listening_mode"
+        private const val POPUP_MIN_INTERVAL_MS = 20_000L
         init {
             System.loadLibrary("bluetooth_socket")
         }
@@ -506,28 +507,25 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         ) {
             if (lidOpen) {
                 Log.d(TAG, "Lid opened")
+                val aacpConnected = BluetoothConnectionManager.aacpSocket?.isConnected == true
+                val bleStatus = bleManager.getMostRecentStatus()
+                if (!aacpConnected && bleStatus != null) {
+                    batteryNotification.setBatteryDirect(
+                        leftLevel = bleStatus.leftBattery ?: 0,
+                        leftCharging = bleStatus.isLeftCharging,
+                        rightLevel = bleStatus.rightBattery ?: 0,
+                        rightCharging = bleStatus.isRightCharging,
+                        caseLevel = bleStatus.caseBattery ?: 0,
+                        caseCharging = bleStatus.isCaseCharging
+                    )
+                    sendBatteryBroadcast()
+                }
+                // Show popup after batteryNotification is refreshed so initial values are populated.
                 showPopup(
                     this@AirPodsService,
                     getSharedPreferences("settings", MODE_PRIVATE).getString("name", "AirPods Pro")
                         ?: "AirPods"
                 )
-                if (BluetoothConnectionManager.aacpSocket?.isConnected == true) return
-                val leftLevel = bleManager.getMostRecentStatus()?.leftBattery ?: 0
-                val rightLevel = bleManager.getMostRecentStatus()?.rightBattery ?: 0
-                val caseLevel = bleManager.getMostRecentStatus()?.caseBattery ?: 0
-                val leftCharging = bleManager.getMostRecentStatus()?.isLeftCharging
-                val rightCharging = bleManager.getMostRecentStatus()?.isRightCharging
-                val caseCharging = bleManager.getMostRecentStatus()?.isCaseCharging
-
-                batteryNotification.setBatteryDirect(
-                    leftLevel = leftLevel,
-                    leftCharging = leftCharging == true,
-                    rightLevel = rightLevel,
-                    rightCharging = rightCharging == true,
-                    caseLevel = caseLevel,
-                    caseCharging = caseCharging == true
-                )
-                sendBatteryBroadcast()
             } else {
                 Log.d(TAG, "Lid closed")
             }
@@ -1497,17 +1495,17 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             sessionReportedWearRaw = "%02x%02x".format(wear[0], wear[1])
         }
         sendXiaomiStateBroadcast(connected = true)
-        if (!canUseLocalAudioRoute()) {
-            Log.d("SmartRouting", "PASSIVE ear detection; preserving remote audio route")
-            return
-        }
         if (config.earDetectionEnabled) {
-            val data = earDetection.copyOfRange(earDetection.size - 2, earDetection.size)
+            val data = if (earDetection.size >= 8) earDetection.copyOfRange(earDetection.size - 2, earDetection.size) else byteArrayOf(0x02, 0x02)
             inEar = data[0] == 0x00.toByte() && data[1] == 0x00.toByte()
 
             val newInEarData = listOf(
                 data[0] == 0x00.toByte(), data[1] == 0x00.toByte()
             )
+            val allowLocalAudio = canUseLocalAudioRoute()
+            if (!allowLocalAudio) {
+                Log.d("SmartRouting", "Ear detection with passive route; still allowing pause protection")
+            }
 
             if (inEarData.sorted() == listOf(false, false) && newInEarData.sorted() != listOf(
                     false, false
@@ -1528,22 +1526,25 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             }
 
             if (newInEarData.contains(true) && inEarData == listOf(false, false)) {
-                connectAudio(this@AirPodsService, device)
-                justEnabledA2dp = true
-                registerA2dpConnectionReceiver()
-                if (MediaController.getMusicActive()) {
-                    MediaController.userPlayedTheMedia = true
+                if (allowLocalAudio) {
+                    connectAudio(this@AirPodsService, device)
+                    justEnabledA2dp = true
+                    registerA2dpConnectionReceiver()
+                    if (MediaController.getMusicActive()) {
+                        MediaController.userPlayedTheMedia = true
+                    }
                 }
             } else if (newInEarData == listOf(false, false)) {
+                // Pause on removal must never be suppressed by Smart Routing route ownership state.
                 MediaController.sendPause(force = true)
-                if (config.disconnectWhenNotWearing) {
+                if (allowLocalAudio && config.disconnectWhenNotWearing) {
                     disconnectAudio(this@AirPodsService, device)
                 }
             }
             val wasNone = inEarData == listOf(false, false)
             val nowSingle = newInEarData.count { it } == 1
 
-            if (wasNone && nowSingle) {
+            if (allowLocalAudio && wasNone && nowSingle) {
                 MediaController.sendPlay()
                 MediaController.iPausedTheMedia = false
                 return
@@ -1566,12 +1567,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
             if (newInEarData.sorted() != inEarData.sorted()) {
                 if (inEar) {
-                    if (!justEnabledA2dp) {
+                    if (!justEnabledA2dp && allowLocalAudio) {
                         MediaController.sendPlay()
                         MediaController.iPausedTheMedia = false
                     }
-                } else {
-                    MediaController.sendPause()
+                } else if (me.kavishdevar.librepods.utils.EarDetectionPolicy.shouldPause(true, inEarData, newInEarData, allowLocalAudio)) {
+                    MediaController.sendPause(force = true)
                 }
             }
         }
@@ -1936,7 +1937,8 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
 
     private var popupWindow: PopupWindow? = null
-    var popupShown = false
+    @Volatile var popupShown = false
+    @Volatile private var lastPopupShownAtMs = 0L
     fun showPopup(service: Service, name: String) {
         if (!sharedPreferences.getBoolean("show_bottom_sheet_popup", true)) {
             return
@@ -1945,16 +1947,31 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             Log.d(TAG, "No permission for SYSTEM_ALERT_WINDOW")
             return
         }
-        if (popupShown) {
+        val now = SystemClock.elapsedRealtime()
+        if (popupShown || now - lastPopupShownAtMs < POPUP_MIN_INTERVAL_MS) {
             return
         }
+        lastPopupShownAtMs = now
         popupShown = true
+        var popupInstance: PopupWindow? = null
         val popup = PopupWindow(service.applicationContext) {
             popupShown = false
-            popupWindow = null
+            if (popupWindow === popupInstance) popupWindow = null
         }
+        popupInstance = popup
         popupWindow = popup
         popup.open(name, batteryNotification)
+    }
+
+    private fun refreshPopupBatteryIfShown() {
+        val popup = popupWindow
+        if (popupShown && popup != null) {
+            try {
+                popup.updateBatteryStatus(batteryNotification)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to refresh popup battery: ${e.message}")
+            }
+        }
     }
 
     var islandOpen = false
@@ -2144,6 +2161,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             putParcelableArrayListExtra("data", ArrayList(batteryNotification.getBattery()))
             setPackage(packageName)
         })
+        val mainHandler = Handler(Looper.getMainLooper())
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            refreshPopupBatteryIfShown()
+        } else {
+            mainHandler.post { refreshPopupBatteryIfShown() }
+        }
         publishMiLinkState()
     }
 

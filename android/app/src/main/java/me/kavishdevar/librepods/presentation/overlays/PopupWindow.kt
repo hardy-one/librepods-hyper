@@ -62,6 +62,7 @@ class PopupWindow(
     private var autoCloseRunnable: Runnable? = null
     private var batteryUpdateReceiver: BroadcastReceiver? = null
     private var viewAdded = false
+    private var closeNotified = false
 
     @Suppress("DEPRECATION")
     private val mParams: WindowManager.LayoutParams = WindowManager.LayoutParams().apply {
@@ -139,6 +140,8 @@ class PopupWindow(
     fun open(name: String = "AirPods Pro", batteryNotification: AirPodsNotifications.BatteryNotification) {
         try {
             if (mView.windowToken == null && mView.parent == null && !isClosing) {
+                closeNotified = false
+                mView.visibility = View.VISIBLE
                 mView.findViewById<TextView>(R.id.name).text = name
 
                 updateBatteryStatus(batteryNotification)
@@ -265,42 +268,65 @@ class PopupWindow(
         updateBatteryStatusFromList(batteryStatus)
     }
 
+    private fun notifyClosedOnce() {
+        if (closeNotified) return
+        closeNotified = true
+        onCloseCallback()
+    }
+
     fun close() {
         try {
-            if (isClosing || (!viewAdded && mView.parent == null)) return
+            if (closeNotified || isClosing) return
             isClosing = true
 
             autoCloseRunnable?.let { autoCloseHandler.removeCallbacks(it) }
             unregisterBatteryUpdateReceiver()
+            // Release service-level popupShown flag immediately so window state cannot get stuck
+            // if the exit animation is cancelled or interrupted.
+            notifyClosedOnce()
 
             val vid = mView.findViewById<VideoView>(R.id.video)
             vid.stopPlayback()
 
+            val finishRemove = {
+                try {
+                    mView.visibility = View.GONE
+                    if (mView.parent != null) {
+                        mWindowManager.removeView(mView)
+                    }
+                    viewAdded = false
+                } catch (e: Exception) {
+                    Log.e("PopupWindow", "Error removing view: ${e.message}")
+                }
+            }
+
+            if (!viewAdded && mView.parent == null) {
+                finishRemove()
+                return
+            }
+
             ObjectAnimator.ofFloat(mView, "translationY", mView.height.toFloat()).apply {
-                duration = 500
+                duration = 350
                 interpolator = AccelerateInterpolator()
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
-                        try {
-                            mView.visibility = View.GONE
-                            if (mView.parent != null) {
-                                mWindowManager.removeView(mView)
-                            }
-                            viewAdded = false
-                        } catch (e: Exception) {
-                            Log.e("PopupWindow", "Error removing view: ${e.message}")
-                        } finally {
-                            isClosing = false
-                            onCloseCallback()
-                        }
+                        finishRemove()
+                    }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        finishRemove()
                     }
                 })
                 start()
             }
         } catch (e: Exception) {
             Log.e("PopupWindow", "Error closing popup: ${e.message}")
-            isClosing = false
-            onCloseCallback()
+            try {
+                if (mView.parent != null) mWindowManager.removeView(mView)
+            } catch (_: Exception) {
+            }
+            viewAdded = false
+            notifyClosedOnce()
         }
     }
 }

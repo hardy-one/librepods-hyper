@@ -323,10 +323,18 @@ class BLEManager(private val context: Context) {
                     listener.onBroadcastFromNewAddress(parsedStatus)
                     Log.d(TAG, "New AirPods device detected: $address")
 
-                    if (currentGlobalLidState == null || currentGlobalLidState != parsedStatus.lidOpen) {
+                    // Do not emit a false lid-open event on re-discovered RPA addresses after timeout;
+                    // only sync the known global state. A genuine physical lid opening is a transition
+                    // from a previously observed closed state on a tracked address.
+                    if (currentGlobalLidState == null) {
                         currentGlobalLidState = parsedStatus.lidOpen
-                        listener.onLidStateChanged(parsedStatus.lidOpen)
-                        Log.d(TAG, "Lid state ${if (parsedStatus.lidOpen) "opened" else "closed"} (detected from new device)")
+                    } else if (currentGlobalLidState != parsedStatus.lidOpen) {
+                        val changed = currentGlobalLidState
+                        currentGlobalLidState = parsedStatus.lidOpen
+                        if (changed == false && parsedStatus.lidOpen) {
+                            listener.onLidStateChanged(true)
+                            Log.d(TAG, "Lid opened (state change)")
+                        }
                     }
                 } else {
                     if (!parsedStatus.hasSameSemanticsAs(previousStatus)) {
@@ -446,9 +454,10 @@ class BLEManager(private val context: Context) {
     private fun checkLidStateTimeout() {
         val currentTime = System.currentTimeMillis()
         if (currentTime - lastBroadcastTime > LID_CLOSE_TIMEOUT_MS && currentGlobalLidState == true) {
-            Log.d(TAG, "No broadcasts for ${LID_CLOSE_TIMEOUT_MS}ms, forcing lid state to closed")
-            currentGlobalLidState = false
-            airPodsStatusListener?.onLidStateChanged(false)
+            // Reset to null instead of false so the next broadcast resyncs silently without emitting
+            // a fake lid-close followed by a spurious lid-open popup on the very next BLE advertisement.
+            Log.d(TAG, "No broadcasts for ${LID_CLOSE_TIMEOUT_MS}ms, clearing lid tracking baseline")
+            currentGlobalLidState = null
         }
     }
 
