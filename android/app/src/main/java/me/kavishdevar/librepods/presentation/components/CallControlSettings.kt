@@ -28,6 +28,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import me.kavishdevar.librepods.R
+import me.kavishdevar.librepods.presentation.screens.CALL_ACTION_MUTE
+import me.kavishdevar.librepods.presentation.screens.CALL_ACTION_HANG_UP
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 @ExperimentalHazeMaterialsApi
@@ -55,13 +57,13 @@ fun CallControlSettings(
         StyledListItem(
             name = muteUnmuteText,
             description = singlePressAction,
-            onClick = { navigateToCallControlScreen(muteUnmuteText) } ,
+            onClick = { navigateToCallControlScreen(CALL_ACTION_MUTE) } ,
         )
 
         StyledListItem(
             name = hangUpText,
             description = doublePressAction,
-            onClick = { navigateToCallControlScreen(hangUpText) }
+            onClick = { navigateToCallControlScreen(CALL_ACTION_HANG_UP) }
         )
 
 //        StyledListItem(

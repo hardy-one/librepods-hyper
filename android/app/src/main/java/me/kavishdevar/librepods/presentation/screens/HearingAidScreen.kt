@@ -55,17 +55,15 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.bluetooth.AACPManager
 import me.kavishdevar.librepods.data.parseTransparencySettingsResponse
-import me.kavishdevar.librepods.data.sendTransparencySettings
+import me.kavishdevar.librepods.data.sendTransparencySettingsNow
 import me.kavishdevar.librepods.presentation.components.ConfirmationDialog
 import me.kavishdevar.librepods.presentation.components.StyledList
 import me.kavishdevar.librepods.presentation.components.StyledListItem
 import me.kavishdevar.librepods.presentation.components.StyledToggle
+import me.kavishdevar.librepods.presentation.settings.isHearingAidEnabled
 import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
 import me.kavishdevar.librepods.presentation.viewmodel.AirPodsViewModel
@@ -85,11 +83,7 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
 
     val state by viewModel.uiState.collectAsState()
 
-    val hearingAidEnabled: Boolean = run {
-        val aidStatus = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID]
-        val assistStatus = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG]
-        (aidStatus?.getOrNull(1) == 0x01.toByte()) && (assistStatus?.getOrNull(0) == 0x01.toByte())
-    }
+    val hearingAidEnabled = isHearingAidEnabled(state.controlStates)
 
     val m3eEnabled = LocalDesignSystem.current != DesignSystem.Apple
     val topPadding = if (m3eEnabled) 0.dp else WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 84.dp
@@ -209,30 +203,30 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
         dismissText = stringResource(R.string.cancel),
         onConfirm = {
             showDialog.value = false
-            val enrolled = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID]?.getOrNull(0) == 0x01.toByte()
-            if (!enrolled) {
-                viewModel.setControlCommandValue(AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID, byteArrayOf(0x01, 0x01))
-            } else {
-                viewModel.setControlCommandValue(AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID, byteArrayOf(0x01, 0x01))
-            }
-            viewModel.setControlCommandByte(AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG, 0x01.toByte())
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    if (state.hearingAidData.isEmpty()) {
-                        Log.w(TAG, "read failed")
-                        return@launch
-                    }
-                    val parsed = parseTransparencySettingsResponse(state.hearingAidData)
+            viewModel.setControlCommandValue(
+                AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID,
+                byteArrayOf(0x01, 0x01)
+            )
+            viewModel.setControlCommandByte(
+                AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG,
+                0x01.toByte()
+            )
+            runCatching {
+                if (state.transparencyData.isEmpty()) {
+                    Log.w(TAG, "transparency read failed, skipping disable")
+                } else {
+                    if (state.transparencyData.size < 100) return@runCatching
+                    val parsed = parseTransparencySettingsResponse(state.transparencyData)
                     if (parsed == null) {
                         Log.w(TAG, "transparency parse failed")
-                        return@launch
+                    } else {
+                        sendTransparencySettingsNow(
+                            viewModel::setATTCharacteristicValue,
+                            parsed.copy(enabled = false)
+                        )
                     }
-                    val disabledSettings = parsed.copy(enabled = false)
-                    sendTransparencySettings(viewModel::setATTCharacteristicValue, disabledSettings)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error disabling transparency: ${e.message}")
                 }
-            }
+            }.onFailure { e -> Log.e(TAG, "Error disabling transparency: ${e.message}") }
         },
         onDismiss = {
             showDialog.value = false

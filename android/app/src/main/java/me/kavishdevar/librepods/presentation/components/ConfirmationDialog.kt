@@ -95,7 +95,10 @@ fun ConfirmationDialog(
                     )
                 ) {
                     Column(
-                        modifier = Modifier.padding(16.dp),
+                        modifier = Modifier.background(
+                            if (LocalDesignSystem.current == DesignSystem.Miuix) top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.background else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            RoundedCornerShape(28.dp)
+                        ).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         Text(

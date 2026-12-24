@@ -99,7 +99,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.onEach
 import java.util.concurrent.atomic.AtomicReference
 import me.kavishdevar.librepods.R
-import me.kavishdevar.librepods.data.shouldApplyDeviceEcho
+import me.kavishdevar.librepods.presentation.settings.DeviceEchoPolicy
 import me.kavishdevar.librepods.presentation.components.StyledButton
 import me.kavishdevar.librepods.presentation.components.StyledList
 import me.kavishdevar.librepods.presentation.components.StyledListItem
@@ -158,6 +158,8 @@ fun EqualizerScreen(
     val scrollState = rememberScrollState()
     var userEdited by remember { mutableStateOf(false) }
     var lastEditAtMillis by remember { mutableLongStateOf(0L) }
+    var editGeneration by remember { mutableLongStateOf(0L) }
+    var lastSent by remember { mutableStateOf<Triple<Int, Int, Int>?>(null) }
     val pendingEq = remember { AtomicReference<Triple<Int, Int, Int>?>(null) }
     val latestSetCustomEq = rememberUpdatedState(setCustomEq)
 
@@ -181,12 +183,18 @@ fun EqualizerScreen(
         fun markEdited() {
             userEdited = true
             lastEditAtMillis = System.currentTimeMillis()
+            editGeneration++
         }
 
         LaunchedEffect(state.customEq) {
-            if (!shouldApplyDeviceEcho(userEdited, lastEditAtMillis, System.currentTimeMillis())) {
-                return@LaunchedEffect
+            val generation = editGeneration
+            when (val decision = DeviceEchoPolicy.decide(Triple(customEq.low, customEq.mid, customEq.high), lastSent, lastEditAtMillis.takeIf { userEdited }, System.currentTimeMillis())) {
+                DeviceEchoPolicy.Decision.Ignore -> return@LaunchedEffect
+                is DeviceEchoPolicy.Decision.ApplyAfter -> delay(decision.delayMillis)
             }
+            if (!DeviceEchoPolicy.canApply(generation, editGeneration)) return@LaunchedEffect
+            if (lastSent == Triple(customEq.low, customEq.mid, customEq.high)) return@LaunchedEffect
+            pendingEq.set(null)
             userEdited = false
             offsets[0].floatValue = eqValueToOffset(customEq.low, maxOffset)
             offsets[1].floatValue = eqValueToOffset(customEq.mid, maxOffset)
@@ -205,12 +213,13 @@ fun EqualizerScreen(
                     )
                 }
             }
-                .filterNotNull()
                 .distinctUntilChanged()
+                .filterNotNull()
                 .onEach { pendingEq.set(it) }
                 .debounce(100.milliseconds)
                 .collect { eq ->
-                    pendingEq.compareAndSet(eq, null)
+                    if (!pendingEq.compareAndSet(eq, null)) return@collect
+                    lastSent = eq
                     latestSetCustomEq.value(eq.first, eq.second, eq.third)
                 }
         }

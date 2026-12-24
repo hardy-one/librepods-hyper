@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
@@ -82,7 +83,7 @@ import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.data.TransparencySettings
 import me.kavishdevar.librepods.data.parseTransparencySettingsResponse
 import me.kavishdevar.librepods.data.sendTransparencySettingsNow
-import me.kavishdevar.librepods.data.shouldApplyDeviceEcho
+import me.kavishdevar.librepods.presentation.settings.DeviceEchoPolicy
 import me.kavishdevar.librepods.presentation.components.StyledSlider
 import me.kavishdevar.librepods.presentation.components.StyledToggle
 import me.kavishdevar.librepods.presentation.settings.EarToneSettings
@@ -158,11 +159,14 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
         }
         var userEdited by remember { mutableStateOf(false) }
         var lastEditAtMillis by remember { mutableLongStateOf(0L) }
+        var editGeneration by remember { mutableLongStateOf(0L) }
+        var lastSent by remember { mutableStateOf<TransparencySettings?>(null) }
         val pendingSettings = remember { AtomicReference<TransparencySettings?>(null) }
 
         fun markEdited() {
             userEdited = true
             lastEditAtMillis = System.currentTimeMillis()
+            editGeneration++
         }
         val phoneMediaEQ = rememberSaveable(
             saver = Saver(
@@ -198,13 +202,14 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
                     )
                 }
             }
-                .filterNotNull()
                 .distinctUntilChanged()
+                .filterNotNull()
                 .onEach { pendingSettings.set(it) }
                 .debounce(100.milliseconds)
                 .collect { settings ->
-                    pendingSettings.compareAndSet(settings, null)
+                    if (!pendingSettings.compareAndSet(settings, null)) return@collect
                     Log.d(TAG, "Updated settings: $settings")
+                    lastSent = settings
                     sendTransparencySettingsNow(viewModel::setATTCharacteristicValue, settings)
                 }
         }
@@ -219,10 +224,16 @@ fun TransparencySettingsScreen(viewModel: AirPodsViewModel) {
         }
 
         LaunchedEffect(state.transparencyData) {
+            if (state.transparencyData.size < 100) return@LaunchedEffect
             val parsedSettings = parseTransparencySettingsResponse(data = state.transparencyData) ?: return@LaunchedEffect
-            if (!shouldApplyDeviceEcho(userEdited, lastEditAtMillis, System.currentTimeMillis())) {
-                return@LaunchedEffect
+            val generation = editGeneration
+            when (val decision = DeviceEchoPolicy.decide(parsedSettings, lastSent, lastEditAtMillis.takeIf { userEdited }, System.currentTimeMillis())) {
+                DeviceEchoPolicy.Decision.Ignore -> return@LaunchedEffect
+                is DeviceEchoPolicy.Decision.ApplyAfter -> delay(decision.delayMillis)
             }
+            if (!DeviceEchoPolicy.canApply(generation, editGeneration)) return@LaunchedEffect
+            if (lastSent == parsedSettings) return@LaunchedEffect
+            pendingSettings.set(null)
             Log.d(TAG, "Initial transparency settings: $parsedSettings")
             userEdited = false
             val amplification = splitEarAmplifications(
