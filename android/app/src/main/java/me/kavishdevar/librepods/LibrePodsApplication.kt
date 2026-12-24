@@ -37,6 +37,7 @@ class LibrePodsApplication: Application(), XposedServiceHelper.OnServiceListener
             this,
             getSharedPreferences("settings", MODE_PRIVATE)
         )
+
     }
 
     override fun onServiceDied(p0: XposedService) {

@@ -4,11 +4,13 @@ import android.bluetooth.BluetoothSocket
 import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import me.kavishdevar.librepods.bluetooth.AACPManager
 import me.kavishdevar.librepods.bluetooth.AirPodsHeartRateSample
@@ -138,12 +140,20 @@ internal class AirPodsHeartRateMonitor(
         return true
     }
 
-    private fun send(current: Measurement, packet: ByteArray): Boolean =
-        measurement === current && canMeasure(current.socket) && aacp.sendPacket(packet, current.socket)
+    private suspend fun send(current: Measurement, packet: ByteArray): Boolean =
+        withContext(Dispatchers.IO) {
+            measurement === current && canMeasure(current.socket) && aacp.sendPacket(packet, current.socket)
+        }
 
     private fun stopSampling(current: Measurement) {
         if (!current.sampling) return
         current.sampling = false
+        CoroutineScope(Dispatchers.IO).launch {
+            if (measurement == null || measurement === current) sendStopPacket(current)
+        }
+    }
+
+    private fun sendStopPacket(current: Measurement) {
         // Stop HRM on this session and leave the separately used motion stream alone.
         val packet = runCatching { protocol.createSamplingPacket(0) }.getOrNull() ?: return
         aacp.sendPacket(packet, current.socket)

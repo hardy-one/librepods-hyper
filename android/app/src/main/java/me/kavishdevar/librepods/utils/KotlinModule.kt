@@ -700,20 +700,27 @@ class KotlinModule: XposedModule() {
                     val authenticate = Build.VERSION.SDK_INT >= 34
                     if (authenticate && sentFromPackage != contract.LIBREPODS_PACKAGE) return
                     val mac = intent.getStringExtra("mac")?.takeIf { it.isNotBlank() } ?: return
+                    // On API < 34 sentFromPackage is unavailable: only trust our package's
+                    // explicit broadcast (LibrePodsService sets setPackage), and never let an
+                    // unverified broadcast override the live connected state.
+                    if (!authenticate && intent.`package` != null &&
+                        intent.`package` != contract.LIBREPODS_PACKAGE
+                    ) return
+                    val trusted = authenticate || intent.`package` == contract.LIBREPODS_PACKAGE
                     val snapshot = XiaomiExactBattery(
                         address = mac,
-                        connected = intent.getBooleanExtra("connected", false),
+                        connected = trusted && intent.getBooleanExtra("connected", false),
                         left = intent.getIntExtra("leftBattery", -1),
                         right = intent.getIntExtra("rightBattery", -1),
                         case = intent.getIntExtra("boxBattery", -1),
-                        leftCharging = authenticate && intent.getBooleanExtra("isLeftCharging", false),
-                        rightCharging = authenticate && intent.getBooleanExtra("isRightCharging", false),
-                        caseCharging = authenticate && intent.getBooleanExtra("isBoxCharging", false),
-                        leftWearing = authenticate && intent.getBooleanExtra("isLeftWearing", false),
-                        rightWearing = authenticate && intent.getBooleanExtra("isRightWearing", false),
-                        wearRaw = if (authenticate) XiaomiExactBattery.validRawWear(intent.getStringExtra("wearRaw")) else null,
+                        leftCharging = trusted && intent.getBooleanExtra("isLeftCharging", false),
+                        rightCharging = trusted && intent.getBooleanExtra("isRightCharging", false),
+                        caseCharging = trusted && intent.getBooleanExtra("isBoxCharging", false),
+                        leftWearing = trusted && intent.getBooleanExtra("isLeftWearing", false),
+                        rightWearing = trusted && intent.getBooleanExtra("isRightWearing", false),
+                        wearRaw = if (trusted) XiaomiExactBattery.validRawWear(intent.getStringExtra("wearRaw")) else null,
                         reportedAnc = intent.getIntExtra("rawAnc", -1).takeIf {
-                            authenticate && intent.getBooleanExtra("ancReported", false) && it in 1..4
+                            trusted && intent.getBooleanExtra("ancReported", false) && it in 1..4
                         },
                     )
                     if (authenticate && snapshot.connected && xiaomiBattery?.matches(mac) != true) {
@@ -817,17 +824,23 @@ class KotlinModule: XposedModule() {
             val (method, knownOs4Schema) = resolveXiaomiBatteryGetter(param) ?: return
             val offlineFindDepth = ThreadLocal<Int>()
             if (knownOs4Schema) {
-                // This getter is shared with offline-find. Leave that use entirely native.
-                val offlineFind = method.declaringClass.getDeclaredMethod(
-                    "getAirpodsStatus", Context::class.java, Bundle::class.java,
-                )
-                hook(offlineFind).intercept { chain ->
-                    val depth = offlineFindDepth.get() ?: 0
-                    offlineFindDepth.set(depth + 1)
-                    try {
-                        chain.proceed()
-                    } finally {
-                        if (depth == 0) offlineFindDepth.remove() else offlineFindDepth.set(depth)
+                // On OEMs where this getter is shared with offline-find, leave that
+                // use entirely native. Only hook a resolvable method; a DexKit fallback
+                // may point at an obfuscated class without `getAirpodsStatus`.
+                val offlineFind = runCatching {
+                    method.declaringClass.getDeclaredMethod(
+                        "getAirpodsStatus", Context::class.java, Bundle::class.java,
+                    )
+                }.getOrNull()
+                if (offlineFind != null) {
+                    hook(offlineFind).intercept { chain ->
+                        val depth = offlineFindDepth.get() ?: 0
+                        offlineFindDepth.set(depth + 1)
+                        try {
+                            chain.proceed()
+                        } finally {
+                            if (depth == 0) offlineFindDepth.remove() else offlineFindDepth.set(depth)
+                        }
                     }
                 }
             }

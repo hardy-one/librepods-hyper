@@ -61,6 +61,7 @@ class PopupWindow(
     private var autoCloseHandler = Handler(Looper.getMainLooper())
     private var autoCloseRunnable: Runnable? = null
     private var batteryUpdateReceiver: BroadcastReceiver? = null
+    private var viewAdded = false
 
     @Suppress("DEPRECATION")
     private val mParams: WindowManager.LayoutParams = WindowManager.LayoutParams().apply {
@@ -114,9 +115,14 @@ class PopupWindow(
 
         mView.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_DOWN) {
-                val touchY = event.rawY
-                val popupTop = mView.top
-                if (touchY < popupTop) {
+                val location = IntArray(2)
+                mView.getLocationOnScreen(location)
+                val left = location[0].toFloat()
+                val top = location[1].toFloat()
+                val right = left + mView.width
+                val bottom = top + mView.height
+                val outside = event.rawX !in left..right || event.rawY !in top..bottom
+                if (outside) {
                     close()
                     true
                 } else {
@@ -146,10 +152,18 @@ class PopupWindow(
                     vid.start()
                 }
 
+                var addSucceeded = false
                 try {
                     mWindowManager.addView(mView, mParams)
+                    viewAdded = true
+                    addSucceeded = true
                 } catch (e: Exception) {
                     e.printStackTrace()
+                }
+                if (!addSucceeded) {
+                    vid.stopPlayback()
+                    onCloseCallback()
+                    return
                 }
 
                 val displayMetrics = mView.context.resources.displayMetrics
@@ -197,17 +211,18 @@ class PopupWindow(
 
         val filter = IntentFilter(AirPodsNotifications.BATTERY_DATA)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(batteryUpdateReceiver, filter, Context.RECEIVER_EXPORTED)
+            context.registerReceiver(batteryUpdateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             context.registerReceiver(batteryUpdateReceiver, filter)
         }
     }
 
     private fun unregisterBatteryUpdateReceiver() {
-        batteryUpdateReceiver?.let {
+        val receiver = batteryUpdateReceiver
+        batteryUpdateReceiver = null
+        receiver?.let {
             try {
                 context.unregisterReceiver(it)
-                batteryUpdateReceiver = null
             } catch (e: Exception) {
                 Log.e("PopupWindow", "Error unregistering battery receiver: ${e.message}")
             }
@@ -252,7 +267,7 @@ class PopupWindow(
 
     fun close() {
         try {
-            if (isClosing) return
+            if (isClosing || (!viewAdded && mView.parent == null)) return
             isClosing = true
 
             autoCloseRunnable?.let { autoCloseHandler.removeCallbacks(it) }
@@ -271,6 +286,7 @@ class PopupWindow(
                             if (mView.parent != null) {
                                 mWindowManager.removeView(mView)
                             }
+                            viewAdded = false
                         } catch (e: Exception) {
                             Log.e("PopupWindow", "Error removing view: ${e.message}")
                         } finally {
