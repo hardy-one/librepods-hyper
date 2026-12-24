@@ -26,6 +26,9 @@
 #include <sys/stat.h>
 #include <elf.h>
 #include <atomic>
+#include <cerrno>
+#include <limits>
+#include <mutex>
 #include <jni.h>
 
 #include "l2c_fcr_hook.h"
@@ -40,7 +43,9 @@ extern "C" {
 
 static HookFunType hook_func = nullptr;
 
-static uint8_t (*original_l2c_fcr_chk_chan_modes)(void *) = nullptr;
+using L2cChkChanModes = uint8_t (*)(void *);
+static L2cChkChanModes original_l2c_fcr_chk_chan_modes = nullptr;
+static L2cChkChanModes original_qti_l2c_fcr_chk_chan_modes = nullptr;
 
 static tBTA_STATUS (*original_BTA_DmSetLocalDiRecord)(tSDP_DI_RECORD *, uint32_t *) = nullptr;
 static tBTA_STATUS (*original_QTI_DmSetLocalDiRecord)(tSDP_DI_RECORD *, uint32_t *) = nullptr;
@@ -62,13 +67,27 @@ static SdpAddAttribute qtiSdpAddAttribute = nullptr;
 static std::atomic<bool> enableSdpHook(false);
 
 uint8_t fake_l2c_fcr_chk_chan_modes(void *p_ccb) {
-    LOGI("fake_l2c_fcr_chk_chan_modes called");
-    uint8_t orig = 0;
-    if (original_l2c_fcr_chk_chan_modes)
-        orig = original_l2c_fcr_chk_chan_modes(p_ccb);
-
-    LOGI("fake_l2c_fcr_chk_chan_modes: orig = %d, returning 1", orig);
     return 1;
+}
+
+static uint8_t fake_qti_l2c_fcr_chk_chan_modes(void *p_ccb) {
+    return 1;
+}
+
+static bool installChkChanModesHook(const char *libname, uintptr_t target) {
+    const bool qti = !strcmp(libname, "libbluetooth_qti.so");
+    L2cChkChanModes *original = qti ? &original_qti_l2c_fcr_chk_chan_modes
+                                    : &original_l2c_fcr_chk_chan_modes;
+    if (*original) return true;
+    void *replacement = reinterpret_cast<void *>(
+            qti ? fake_qti_l2c_fcr_chk_chan_modes : fake_l2c_fcr_chk_chan_modes);
+    const int result = hook_func(reinterpret_cast<void *>(target), replacement,
+                                 reinterpret_cast<void **>(original));
+    if (result != 0 || !*original) {
+        LOGE("%s: l2c_fcr_chk_chan_modes hook failed (result=%d)", libname, result);
+        return false;
+    }
+    return true;
 }
 
 static void advertiseTipiCapability(uint32_t handle, SdpAddAttribute add_attribute) {
@@ -139,52 +158,53 @@ static uint16_t fake_QTI_SDP_SetLocalDiRecord(const tSDP_DI_RECORD *record, uint
 
 static bool decompressXZ(const uint8_t *input, size_t input_size, std::vector<uint8_t> &output) {
 
-    LOGI("decompressXZ called with input_size: %zu", input_size);
-
-    xz_crc32_init();
+    static std::once_flag crc32_init_flag;
+    std::call_once(crc32_init_flag, [] { xz_crc32_init(); });
 #ifdef XZ_USE_CRC64
-    xz_crc64_init();
+    static std::once_flag crc64_init_flag;
+    std::call_once(crc64_init_flag, [] { xz_crc64_init(); });
 #endif
 
-    struct xz_dec *dec = xz_dec_init(XZ_DYNALLOC, 64U << 20);
+    constexpr size_t max_output_size = 64U << 20;
+    struct xz_dec *dec = xz_dec_init(XZ_DYNALLOC, max_output_size);
     if (!dec) {
         LOGE("decompressXZ: xz_dec_init failed");
         return false;
     }
-    LOGI("decompressXZ: xz_dec_init succeeded");
 
     struct xz_buf buf{};
     buf.in = input;
     buf.in_pos = 0;
     buf.in_size = input_size;
 
-    output.resize(input_size * 8);
+    size_t initial_size = input_size <= max_output_size / 8 ? input_size * 8 : max_output_size;
+    if (initial_size == 0) initial_size = 4096;
+    output.resize(initial_size);
 
     buf.out = output.data();
     buf.out_pos = 0;
     buf.out_size = output.size();
 
-    LOGI("decompressXZ: entering decompression loop");
     while (true) {
-        LOGI("decompressXZ: xz_dec_run iteration, buf.in_pos: %zu, buf.out_pos: %zu", buf.in_pos,
-             buf.out_pos);
         enum xz_ret ret = xz_dec_run(dec, &buf);
-
-        LOGI("decompressXZ: xz_dec_run returned %d", ret);
 
         if (ret == XZ_STREAM_END)
             break;
 
         if (ret != XZ_OK) {
-            LOGE("decompressXZ: xz_dec_run error");
+            LOGE("decompressXZ: xz_dec_run error %d", ret);
             xz_dec_end(dec);
             return false;
         }
 
         if (buf.out_pos == buf.out_size) {
             size_t old = output.size();
-            LOGI("decompressXZ: resizing output to %zu", old * 2);
-            output.resize(old * 2);
+            if (old >= max_output_size) {
+                LOGE("decompressXZ: output exceeds %zu bytes", max_output_size);
+                xz_dec_end(dec);
+                return false;
+            }
+            output.resize(std::min(old * 2, max_output_size));
             buf.out = output.data();
             buf.out_size = output.size();
         }
@@ -192,13 +212,10 @@ static bool decompressXZ(const uint8_t *input, size_t input_size, std::vector<ui
 
     output.resize(buf.out_pos);
     xz_dec_end(dec);
-    LOGI("decompressXZ: decompression successful, output size: %zu", output.size());
     return true;
 }
 
 static bool getLibraryPath(const char *name, std::string &out) {
-    LOGI("getLibraryPath called with name: %s", name);
-
     FILE *fp = fopen("/proc/self/maps", "r");
     if (!fp) {
         LOGE("getLibraryPath: fopen failed");
@@ -207,15 +224,14 @@ static bool getLibraryPath(const char *name, std::string &out) {
 
     char line[1024];
 
-    LOGI("getLibraryPath: scanning /proc/self/maps");
     while (fgets(line, sizeof(line), fp)) {
         if (strstr(line, name)) {
-            LOGI("getLibraryPath: found line containing %s", name);
             char *path = strchr(line, '/');
             if (path) {
                 out = path;
-                out.erase(out.find('\n'));
-                LOGI("getLibraryPath: path found: %s", out.c_str());
+                const size_t newline = out.find('\n');
+                if (newline == std::string::npos) continue;
+                out.erase(newline);
                 fclose(fp);
                 return true;
             }
@@ -223,13 +239,10 @@ static bool getLibraryPath(const char *name, std::string &out) {
     }
 
     fclose(fp);
-    LOGI("getLibraryPath: failed to find path for %s", name);
     return false;
 }
 
 static uintptr_t getModuleBase(const char *name) {
-    LOGI("getModuleBase called with name: %s", name);
-
     FILE *fp = fopen("/proc/self/maps", "r");
     if (!fp) {
         LOGE("getModuleBase: fopen failed");
@@ -239,17 +252,14 @@ static uintptr_t getModuleBase(const char *name) {
     char line[1024];
     uintptr_t base = 0;
 
-    LOGI("getModuleBase: scanning /proc/self/maps");
     while (fgets(line, sizeof(line), fp)) {
         if (strstr(line, name)) {
             base = strtoull(line, nullptr, 16);
-            LOGI("getModuleBase: found base at 0x%lx", base);
             break;
         }
     }
 
     fclose(fp);
-    LOGI("getModuleBase: failed to find base for %s", name);
     return base;
 }
 
@@ -258,18 +268,25 @@ enum class SymbolMatch { Substring, Prefix, Exact };
 static bool validSectionTable(const std::vector<uint8_t> &elf, const Elf64_Ehdr *eh,
                               const Elf64_Shdr **out_shdr, const char **out_shstr) {
     if (elf.size() < sizeof(Elf64_Ehdr)) return false;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0) return false;
+    if (eh->e_ident[EI_CLASS] != ELFCLASS64) return false;
+    if (eh->e_shentsize != sizeof(Elf64_Shdr)) return false;
     if (eh->e_shoff == 0 || eh->e_shnum == 0 || eh->e_shstrndx >= eh->e_shnum) return false;
-    if (eh->e_shentsize < sizeof(Elf64_Shdr)) return false;
     if (eh->e_shoff > elf.size() ||
         static_cast<uint64_t>(eh->e_shnum) > (elf.size() - eh->e_shoff) / eh->e_shentsize) {
         return false;
     }
-    auto *shdr = reinterpret_cast<const Elf64_Shdr *>(elf.data() + eh->e_shoff);
-    const Elf64_Shdr &shstr_hdr = shdr[eh->e_shstrndx];
+    auto section = [&](uint64_t index) -> const Elf64_Shdr * {
+        return reinterpret_cast<const Elf64_Shdr *>(elf.data() + eh->e_shoff +
+                                                    index * eh->e_shentsize);
+    };
+    const Elf64_Shdr *shstr_hdr_ptr = section(eh->e_shstrndx);
+    if (!shstr_hdr_ptr) return false;
+    const Elf64_Shdr &shstr_hdr = *shstr_hdr_ptr;
     if (shstr_hdr.sh_offset > elf.size() || shstr_hdr.sh_size > elf.size() - shstr_hdr.sh_offset) {
         return false;
     }
-    *out_shdr = shdr;
+    *out_shdr = section(0);
     *out_shstr = reinterpret_cast<const char *>(elf.data() + shstr_hdr.sh_offset);
     return true;
 }
@@ -303,8 +320,6 @@ static bool matchesSymbol(std::string_view name, std::string_view pattern, Symbo
 static uint64_t
 findSymbolOffsetDynsym(const std::vector<uint8_t> &elf, const char *pattern,
                        SymbolMatch match = SymbolMatch::Substring, std::string *matched_name = nullptr) {
-
-    LOGI("findSymbolOffsetDynsym called with %s", pattern);
 
     if (elf.size() < sizeof(Elf64_Ehdr)) return 0;
     auto *eh = reinterpret_cast<const Elf64_Ehdr *>(elf.data());
@@ -349,8 +364,6 @@ findSymbolOffsetDynsym(const std::vector<uint8_t> &elf, const char *pattern,
     auto *symbols = reinterpret_cast<const Elf64_Sym *>(symbols_bytes);
     const char *strings = reinterpret_cast<const char *>(strings_bytes);
 
-    LOGI("findSymbolOffsetDynsym: scanning %zu symbols", count);
-
     for (size_t i = 0; i < count; ++i) {
         if (symbols[i].st_name >= string_count) continue;
         const char *name = strings + symbols[i].st_name;
@@ -359,22 +372,16 @@ findSymbolOffsetDynsym(const std::vector<uint8_t> &elf, const char *pattern,
         if (symbols[i].st_shndx != SHN_UNDEF && ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC &&
             matchesSymbol(name, pattern, match)) {
 
-            LOGI("findSymbolOffsetDynsym: matched %s @ 0x%lx", name,
-                 (unsigned long) symbols[i].st_value);
-
             if (matched_name) *matched_name = name;
             return symbols[i].st_value;
         }
     }
 
-    LOGI("findSymbolOffsetDynsym: no match for %s", pattern);
     return 0;
 }
 
 static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *pattern,
                                  SymbolMatch match = SymbolMatch::Substring, std::string *matched_name = nullptr) {
-
-    LOGI("findSymbolOffset called with pattern: %s", pattern);
 
     if (elf.size() < sizeof(Elf64_Ehdr)) return 0;
     auto *eh = reinterpret_cast<const Elf64_Ehdr *>(elf.data());
@@ -389,7 +396,6 @@ static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *pa
     const Elf64_Shdr *symtab = nullptr;
     const Elf64_Shdr *strtab = nullptr;
 
-    LOGI("findSymbolOffset: parsing ELF sections");
     for (int i = 0; i < eh->e_shnum; ++i) {
         if (!validStringName(elf, shstr, shstr_hdr.sh_offset, shstr_hdr.sh_size, shdr[i].sh_name)) {
             LOGE("findSymbolOffset: section name out of bounds");
@@ -406,8 +412,6 @@ static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *pa
         LOGE("findSymbolOffset: symtab or strtab not found");
         return 0;
     }
-    LOGI("findSymbolOffset: found symtab and strtab");
-
     const uint8_t *symbols_bytes = nullptr;
     const uint8_t *strings_bytes = nullptr;
     size_t count = 0;
@@ -420,7 +424,6 @@ static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *pa
     auto *symbols = reinterpret_cast<const Elf64_Sym *>(symbols_bytes);
     const char *strings = reinterpret_cast<const char *>(strings_bytes);
 
-    LOGI("findSymbolOffset: scanning %zu symbols", count);
     for (size_t i = 0; i < count; ++i) {
         if (symbols[i].st_name >= string_count) continue;
         const char *name = strings + symbols[i].st_name;
@@ -429,15 +432,11 @@ static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *pa
         if (symbols[i].st_shndx != SHN_UNDEF && ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC &&
             matchesSymbol(name, pattern, match)) {
 
-            LOGI("findSymbolOffset: matched symbol %s at 0x%lx", name,
-                 (unsigned long) symbols[i].st_value);
-
             if (matched_name) *matched_name = name;
             return symbols[i].st_value;
         }
     }
 
-    LOGI("findSymbolOffset: no match found for %s", pattern);
     return 0;
 }
 
@@ -458,14 +457,10 @@ static bool installDiRecordHook(const char *libname, const char *api, uintptr_t 
     const int result = hook_func(reinterpret_cast<void *>(target),
                                  reinterpret_cast<void *>(replacement),
                                  reinterpret_cast<void **>(&original));
-    LOGI("%s hook result=%d tipi_writer=%d stack=%s", api, result,
-         add_attribute != nullptr, libname);
     return result == 0 && original;
 }
 
 static bool hookLibrary(const char *libname) {
-    LOGI("hookLibrary called with libname: %s", libname);
-
     if (!hook_func) {
         LOGE("hook_func not initialized");
         return false;
@@ -476,7 +471,6 @@ static bool hookLibrary(const char *libname) {
         LOGE("Failed to locate %s", libname);
         return false;
     }
-    LOGI("hookLibrary: located path: %s", path.c_str());
 
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) {
@@ -490,17 +484,37 @@ static bool hookLibrary(const char *libname) {
         close(fd);
         return false;
     }
-    LOGI("hookLibrary: opened file, size: %lld", (long long) st.st_size);
+    if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > std::numeric_limits<size_t>::max()) {
+        LOGE("hookLibrary: invalid file size");
+        close(fd);
+        return false;
+    }
 
-    std::vector<uint8_t> file(st.st_size);
-    read(fd, file.data(), st.st_size);
+    std::vector<uint8_t> file(static_cast<size_t>(st.st_size));
+    size_t total_read = 0;
+    while (total_read < file.size()) {
+        const ssize_t n = read(fd, file.data() + total_read, file.size() - total_read);
+        if (n > 0) {
+            total_read += static_cast<size_t>(n);
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            LOGE("hookLibrary: read failed");
+            close(fd);
+            return false;
+        }
+    }
     close(fd);
+    if (total_read != file.size()) {
+        LOGE("hookLibrary: short read");
+        return false;
+    }
 
     if (file.size() < sizeof(Elf64_Ehdr)) {
         LOGE("hookLibrary: file too small for ELF header");
         return false;
     }
-    auto *eh = reinterpret_cast<Elf64_Ehdr *>(file.data());
+    auto *eh = reinterpret_cast<const Elf64_Ehdr *>(file.data());
     const Elf64_Shdr *shdr = nullptr;
     const char *shstr = nullptr;
     if (!validSectionTable(file, eh, &shdr, &shstr)) {
@@ -515,14 +529,12 @@ static bool hookLibrary(const char *libname) {
     uint64_t sdp_registration_offset = 0;
     uint64_t add_attribute_offset = 0;
 
-    for (int i = 0; i < eh->e_shnum; ++i) {
+    for (uint64_t i = 0; i < eh->e_shnum; ++i) {
         if (!validStringName(file, shstr, shstr_hdr.sh_offset, shstr_hdr.sh_size, shdr[i].sh_name)) {
             LOGE("hookLibrary: section name out of bounds");
             return false;
         }
         if (!strcmp(shstr + shdr[i].sh_name, ".gnu_debugdata")) {
-            LOGI("hookLibrary: found .gnu_debugdata section");
-
             if (shdr[i].sh_offset > file.size() || shdr[i].sh_size > file.size() - shdr[i].sh_offset) {
                 LOGE("hookLibrary: .gnu_debugdata out of bounds");
                 return false;
@@ -552,7 +564,6 @@ static bool hookLibrary(const char *libname) {
     }
 
     if (!chk_offset) {
-        LOGI("fallback dynsym chk");
         chk_offset = findSymbolOffsetDynsym(file, "l2c_fcr_chk_chan_modes");
     }
 
@@ -575,10 +586,7 @@ static bool hookLibrary(const char *libname) {
     }
 
     if (chk_offset) {
-        void *target = reinterpret_cast<void *>(base + chk_offset);
-        hook_func(target, (void *) fake_l2c_fcr_chk_chan_modes,
-                  (void **) &original_l2c_fcr_chk_chan_modes);
-        LOGI("hooked chk");
+        installChkChanModesHook(libname, base + chk_offset);
     }
 
     // JNI and QTI can coexist. Use the registration and writer from the same stack.
@@ -607,15 +615,11 @@ static bool hookLibrary(const char *libname) {
 }
 
 static void on_library_loaded(const char *name, void *) {
-    LOGI("on_library_loaded called with name: %s", name);
-
     if (strstr(name, "libbluetooth_jni.so")) {
-        LOGI("Bluetooth JNI loaded");
         hookLibrary("libbluetooth_jni.so");
     }
 
     if (strstr(name, "libbluetooth_qti.so")) {
-        LOGI("Bluetooth QTI loaded");
         hookLibrary("libbluetooth_qti.so");
     }
 }
@@ -623,7 +627,10 @@ static void on_library_loaded(const char *name, void *) {
 extern "C" [[gnu::visibility("default")]]
 [[gnu::used]]
 NativeOnModuleLoaded native_init(const NativeAPIEntries *entries) {
-    LOGI("native_init called with entries: %p", entries);
+    if (!entries || !entries->hook_func) {
+        LOGE("native_init: hook_func unavailable");
+        return nullptr;
+    }
     hook_func = (HookFunType) entries->hook_func;
     LOGI("LibrePodsNativeHook initialized, sdp hook enabled: %d",
          enableSdpHook.load(std::memory_order_relaxed));
@@ -633,7 +640,6 @@ NativeOnModuleLoaded native_init(const NativeAPIEntries *entries) {
 extern "C" JNIEXPORT void JNICALL
 Java_me_kavishdevar_librepods_utils_NativeBridge_setSdpHook(JNIEnv *, jobject thiz,
                                                             jboolean enable) {
-    LOGI("setSdpHook called with enable: %d", enable);
     enableSdpHook.store(enable, std::memory_order_relaxed);
 
     LOGI("sdp hook enabled: %d", enable);

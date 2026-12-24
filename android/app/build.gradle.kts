@@ -46,12 +46,14 @@ android {
     }
     namespace = "me.kavishdevar.librepods"
     compileSdk = 37
+    flavorDimensions += "env"
 
     // Protocol tests exercise packet reception with Android logging stubbed on the JVM.
     testOptions.unitTests.isReturnDefaultValues = true
 
     defaultConfig {
         applicationId = "me.kavishdevar.librepods"
+        minSdk = 33
         targetSdk = 37
         versionCode = appVersionCode
         versionName = appVersionName
@@ -71,18 +73,9 @@ android {
             if (releaseSigningAvailable) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            defaultConfig {
-                minSdk = 33
-            }
         }
         debug {
-            if (releaseSigningAvailable) {
-                signingConfig = signingConfigs.getByName("release")
-            }
             versionNameSuffix = "-debug"
-            defaultConfig {
-                minSdk = 33
-            }
         }
     }
     productFlavors {
@@ -122,8 +115,6 @@ android {
     }
 
     ndkVersion = "30.0.14904198"
-
-    flavorDimensions += "env"
 }
 
 dependencies {
@@ -137,19 +128,16 @@ dependencies {
     implementation(libs.androidx.lifecycle.process)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
-    implementation(libs.androidx.ui)
     implementation(libs.androidx.ui.graphics)
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.androidx.material3)
     implementation(libs.annotations)
-    implementation(libs.androidx.navigation.compose)
     implementation(libs.androidx.constraintlayout)
     implementation(libs.haze)
     implementation(libs.haze.materials)
     implementation(libs.androidx.dynamicanimation)
-    implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material.icons.core)
-    implementation(libs.billing)
+    add("playImplementation", libs.billing)
     debugImplementation(libs.androidx.compose.ui.tooling)
     implementation(libs.androidx.compose.foundation.layout)
     implementation(libs.aboutlibraries)
@@ -161,8 +149,8 @@ dependencies {
     implementation(libs.libxposed.service)
     implementation(libs.dexkit)
     implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.2")
-    implementation(libs.play.review)
-    implementation(libs.play.review.ktx)
+    add("playImplementation", libs.play.review)
+    add("playImplementation", libs.play.review.ktx)
     implementation(libs.androidx.navigation3.ui)
     implementation(libs.androidx.navigation3.runtime)
     implementation(libs.androidx.lifecycle.viewmodel.navigation3)
